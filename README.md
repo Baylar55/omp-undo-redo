@@ -1,9 +1,12 @@
 # OMP Undo/Redo
 
 [![npm version](https://img.shields.io/npm/v/%40baylarsadigov%2Fomp-undo-redo)](https://www.npmjs.com/package/@baylarsadigov/omp-undo-redo)
+[![npm downloads](https://img.shields.io/npm/dm/%40baylarsadigov%2Fomp-undo-redo)](https://www.npmjs.com/package/@baylarsadigov/omp-undo-redo)
 [![CI](https://github.com/Baylar55/omp-undo-redo/actions/workflows/ci.yml/badge.svg)](https://github.com/Baylar55/omp-undo-redo/actions/workflows/ci.yml)
 
 `/undo` and `/redo` for [Oh My Pi (OMP)](https://omp.sh) and [Pi](https://pi.dev). `/undo` takes the conversation back to your last prompt and puts your files back as they were before that turn; `/redo` goes forward again. No changes to the agent's source or session format.
+
+Used by [harness-remote](https://github.com/giuliastro/harness-remote), whose remote clients offer Undo and Redo for OMP sessions through this extension.
 
 Know this before relying on it:
 
