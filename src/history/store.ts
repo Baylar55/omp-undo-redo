@@ -94,7 +94,12 @@ export class SessionHistoryStore {
       }
       const value = JSON.parse(await readFile(path, "utf8")) as unknown;
       const parsed = parseHistory(value, this.sessionId, this.repository);
-      if (!parsed) return { status: "unavailable", reason: "unusable" };
+      if (!parsed) {
+        // A newer version wrote this file: leave it for that version, never overwrite it.
+        const schema = (value as { schemaVersion?: unknown } | null)?.schemaVersion;
+        if (typeof schema === "number" && schema > HISTORY_SCHEMA_CURRENT) this.frozen = true;
+        return { status: "unavailable", reason: "unusable" };
+      }
       const refPrefix = historyRefPrefix(parsed.sessionHash);
       const refs = await existingRefs(this.git, this.repository, refPrefix);
       if (refs === null) {

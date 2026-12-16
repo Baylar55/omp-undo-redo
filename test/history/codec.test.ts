@@ -98,6 +98,50 @@ describe("history codec", () => {
       gitRow,
     ]);
   });
+
+  it("never overwrites a history file written by a newer schema", async () => {
+    const gitDir = await mkdtemp(join(tmpdir(), "history-codec-"));
+    temporaryDirectories.push(gitDir);
+    const repository: GitRepository = {
+      worktree: gitDir,
+      gitDir,
+      commonDir: gitDir,
+      storeDir: gitDir,
+    };
+    const sessionId = "future-schema-session";
+    const path = historyPath(repository, sessionId);
+    const content = JSON.stringify({
+      schemaVersion: 4,
+      sessionHash: createHash("sha256").update(sessionId).digest("hex"),
+      repository,
+      checkpoints: [],
+      currentIndex: -1,
+    });
+    await mkdir(join(gitDir, "omp-undo-redo", "history"), { recursive: true });
+    await writeFile(path, content);
+    const git: GitRunner = async () => ({ stdout: "", stderr: "", code: 0 });
+    const store = new SessionHistoryStore(sessionId, repository, git);
+    const reader = { getLeafId: () => null, getBranch: () => [], getEntry: () => undefined };
+
+    await expect(store.load(reader)).resolves.toEqual({
+      status: "unavailable",
+      reason: "unusable",
+    });
+    await expect(
+      store.save({
+        checkpoints: [
+          {
+            kind: "session",
+            reason: "resumed_checkpoint_unavailable",
+            parentLeafId: null,
+            leafId: "r1",
+          },
+        ],
+        currentIndex: 0,
+      }),
+    ).rejects.toThrow("refusing to overwrite");
+    expect(await readFile(path, "utf8")).toBe(content);
+  });
 });
 
 describe("empty history load after session_exit", () => {
