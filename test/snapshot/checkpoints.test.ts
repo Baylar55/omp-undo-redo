@@ -3282,6 +3282,43 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
+  it("fails and rolls back when git apply exits 0 but could not delete a file", async () => {
+    // Regression: git only warns when it cannot unlink a file (Windows, file
+    // held open) and still exits 0.
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      const prepared = await prepareBeforeTurn(snap, "apply-locked-session", defaultPool);
+      expect(prepared.status).toBe("git");
+      if (prepared.status !== "git") return;
+      await writeFile(join(cwd, "tracked.txt"), "turn\n");
+      await writeFile(join(cwd, "created.txt"), "created\n");
+      const finished = await finishAfterTurn(snap, prepared.checkpoint, null, null, defaultPool);
+      expect(finished.status).toBe("git");
+      if (finished.status !== "git") return;
+      const { afterHash, beforeHash } = finished.checkpoint;
+
+      const lockedApply: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) => {
+          const result = await snap(args, options);
+          if (args.includes("apply") && !args.includes("--check")) {
+            await writeFile(join(cwd, "created.txt"), "created\n");
+          }
+          return result;
+        },
+        { cwd: snap.cwd, env: snap.env },
+      );
+      // Rollback leaves the worktree at the source, so a retry is offered.
+      expect(await applyCheckpoint(lockedApply, afterHash, beforeHash)).toEqual({
+        status: "failed",
+      });
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("turn\n");
+      expect(await readFile(join(cwd, "created.txt"), "utf8")).toBe("created\n");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("rolls nothing back when git apply stopped at its own check, and reports a conflict", async () => {
     // Regression: the user deleting or truncating a patched file between
     // `apply --check` and apply fails apply before it writes anything, and

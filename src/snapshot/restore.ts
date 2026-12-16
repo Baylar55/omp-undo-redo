@@ -499,7 +499,29 @@ async function applyPatch(
         return { conflictedFiles: check.error ? [] : applyCheckPaths(check.stderr) };
       }
     }
+    // `git apply` only warns, and still exits 0, when it cannot unlink a file
+    // (on Windows one another process holds open), so a deletion is verified
+    // on disk (`D` only: a typechange is no plain unlink). A deleted path
+    // whose case twin was served as the same file (`deferred`) is skipped: a
+    // case-insensitive file system shows the new file under the old name.
+    // Any error but "no such path" counts as still there: unknown is not gone.
+    const twinned = new Set(deferred.map((path) => path.toLowerCase()));
+    let lingering = false;
     if (applied.code === 0) {
+      for (const { path, status } of changes.filter(isApplied)) {
+        if (status !== "D" || twinned.has(path.toLowerCase())) continue;
+        const gone = await lstat(join(worktree, path)).then(
+          () => false,
+          (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR",
+        );
+        if (!gone) {
+          debugLog({ event: "restore-lingering", path });
+          lingering = true;
+          break;
+        }
+      }
+    }
+    if (applied.code === 0 && !lingering) {
       if (reconvert.length === 0) return { restoredFiles };
       // Without stat data in the index every path is rewritten.
       const checkout = await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
