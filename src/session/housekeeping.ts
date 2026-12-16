@@ -142,6 +142,41 @@ export async function sweepPrivateRepoRetention(services: ExtensionServices): Pr
   }
 }
 
+/** Gap between re-sweeps: 12 h, or a quarter of a shorter retention (fractions
+ *  of a day are allowed) so a secret outlives it by at most a quarter; never
+ *  under `floorMs`. 0 keeps history forever, but the sweep still retries gcs. */
+export function retentionResweepIntervalMs(retentionDays: number, floorMs: number): number {
+  const capMs = 12 * 60 * 60 * 1000;
+  if (retentionDays <= 0) return capMs;
+  return Math.min(capMs, Math.max(floorMs, (retentionDays * 24 * 60 * 60 * 1000) / 4));
+}
+
+/** Re-runs retention for a long-lived process: `expireRepository` caches per
+ *  store and the first session starts the sweep only once, so without this a
+ *  process left open past `retentionDays` never expires anything again.
+ *  Chains after the previous sweep (the field always names the latest
+ *  retention work, so a slow sweep is never overlapped) and in-flight
+ *  expiries, then drops only the cache entries it waited on (an expiry
+ *  started meanwhile stays cached). Never rejects. */
+export function resweepRetention(services: ExtensionServices): Promise<void> {
+  const previous = services.privateRetentionSweep;
+  if (!previous || services.flags.closing) return Promise.resolve();
+  const sweep = (async () => {
+    await previous;
+    const settled = [...services.expirationPromises];
+    await Promise.allSettled(settled.map(([, expiration]) => expiration));
+    for (const [key, expiration] of settled) {
+      if (services.expirationPromises.get(key) === expiration) {
+        services.expirationPromises.delete(key);
+      }
+    }
+    if (services.flags.closing) return;
+    await track(() => sweepPrivateRepoRetention(services), services.housekeepingOperations);
+  })().catch(() => undefined);
+  services.privateRetentionSweep = sweep;
+  return sweep;
+}
+
 /** Store housekeeping on the way out, detached so a slow expiry, sweep or
  *  gc never holds the shutdown handler. Turn work, sweeps and gcs (eviction
  *  defers to all of them) and in-flight expiries finish first: a sweep can

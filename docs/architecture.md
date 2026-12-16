@@ -331,7 +331,9 @@ The first session start of every OMP process also sweeps _every_ store under `<s
 not only the current workspace's, so a workspace that is never reopened still has its dormant
 history expired; any store that lost refs this way then gets a background
 `git gc --prune=1.hour.ago`, which deletes the expired snapshot objects while sparing objects a
-concurrent capture wrote in the last hour.
+concurrent capture wrote in the last hour. A process that stays open repeats the sweep every 12
+hours (every quarter of the retention when that is under two days, never more often than every 10
+minutes), dropping each store's cached expiry first.
 
 ### Garbage collection
 

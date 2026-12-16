@@ -13,7 +13,12 @@ import {
   recordSessionId,
   stateOf,
 } from "./controller.js";
-import { isMainSession, runShutdownHousekeeping } from "./housekeeping.js";
+import {
+  isMainSession,
+  resweepRetention,
+  retentionResweepIntervalMs,
+  runShutdownHousekeeping,
+} from "./housekeeping.js";
 import type { SessionNavigation } from "./navigation.js";
 import type { ExtensionServices } from "./services.js";
 import { agentEnd, settleContinuation } from "./turn-end.js";
@@ -79,6 +84,16 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     }
   }, HEARTBEAT_INTERVAL_MS);
   heartbeatTimer.unref();
+
+  // Snapshots of secrets (.env) must not outlive the retention promise in a
+  // process that stays up for days: re-run the expiry sweep on a slow timer.
+  const retentionTimer = setInterval(
+    () => {
+      if (services.flags.servesMainSession) void resweepRetention(services);
+    },
+    retentionResweepIntervalMs(services.retentionDays, HEARTBEAT_INTERVAL_MS),
+  );
+  retentionTimer.unref();
 
   const navigations = (): SessionNavigation[] =>
     [...sessions.values()].flatMap((s) => (s.navigation === undefined ? [] : [s.navigation]));
@@ -334,6 +349,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     }
     shutdownPromise = (async () => {
       clearInterval(heartbeatTimer);
+      clearInterval(retentionTimer);
       // Priority order: whatever OMP's cap cuts off runs on in the background
       // and is lost only if the process exits first.
       const teardown = (async () => {

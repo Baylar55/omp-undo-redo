@@ -2,6 +2,12 @@
 
 All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
+## [Unreleased]
+
+### Fixed
+
+- **A long-running OMP process stopped expiring snapshots after its first minutes.** Retention ran once per process: each store's expiry was cached for the process lifetime and the all-stores sweep started only at the first session. An always-on OMP (or a remote host serving sessions) kept plaintext snapshots of files like `.env` past the promised retention. The sweep now repeats every 12 hours, or every quarter of the retention when that is shorter than two days (never more often than every 10 minutes).
+
 ## [1.8.1] - 2026-11-21
 
 ### Changed
