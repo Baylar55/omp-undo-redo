@@ -605,6 +605,73 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
+  // The link is deleted by the same patch that recreates the folder below it.
+  it.runIf(process.platform !== "win32")(
+    "undoes and redoes a folder swapped for a symlink during the turn",
+    async () => {
+      const { cwd, git, snap } = await makeRepo();
+      const outside = await mkdtemp(join(tmpdir(), "omp-undo-redo-outside-"));
+      try {
+        await initializeBranch(git, cwd);
+        await writeFile(join(outside, "keep.txt"), "outside\n");
+        // Same name as the folder's file: redo must not read it through the new link.
+        await writeFile(join(outside, "a.ts"), "outside a\n");
+        await mkdir(join(cwd, "lib"));
+        await writeFile(join(cwd, "lib", "a.ts"), "a\n");
+        const before = pendingCheckpoint(await prepareBeforeTurn(snap, "swap", defaultPool));
+        await rm(join(cwd, "lib"), { recursive: true });
+        await symlink(outside, join(cwd, "lib"), "dir");
+        const after = completedCheckpoint(
+          await finishAfterTurn(snap, before, null, null, defaultPool),
+        );
+
+        const undone = await applyCheckpoint(snap, after.afterHash, after.beforeHash);
+        expect(undone).toMatchObject({ status: "applied" });
+        expect((await lstat(join(cwd, "lib"))).isDirectory()).toBe(true);
+        expect(await readFile(join(cwd, "lib", "a.ts"), "utf8")).toBe("a\n");
+        expect(await readFile(join(outside, "keep.txt"), "utf8")).toBe("outside\n");
+        expect((await readdir(outside)).sort()).toEqual(["a.ts", "keep.txt"]);
+
+        const redone = await applyCheckpoint(snap, after.beforeHash, after.afterHash);
+        expect(redone).toMatchObject({ status: "applied" });
+        expect((await lstat(join(cwd, "lib"))).isSymbolicLink()).toBe(true);
+        expect(await readFile(join(outside, "a.ts"), "utf8")).toBe("outside a\n");
+        expect((await readdir(outside)).sort()).toEqual(["a.ts", "keep.txt"]);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // Runs everywhere: a file swapped for a folder is the same D + A shape and
+  // must not read as a deletion that lingered.
+  it("undoes and redoes a file swapped for a folder during the turn", async () => {
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      await writeFile(join(cwd, "lib"), "file\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "file-folder", defaultPool));
+      await rm(join(cwd, "lib"));
+      await mkdir(join(cwd, "lib"));
+      await writeFile(join(cwd, "lib", "a.ts"), "a\n");
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      expect(await applyCheckpoint(snap, after.afterHash, after.beforeHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "lib"), "utf8")).toBe("file\n");
+      expect(await applyCheckpoint(snap, after.beforeHash, after.afterHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "lib", "a.ts"), "utf8")).toBe("a\n");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   // `git apply` checks a created path against the worktree before it deletes
   // anything, and a case-insensitive file system serves the deleted path to
   // it under the new case: a case-only rename always read as a conflict.
@@ -3588,6 +3655,8 @@ describe("pathsBeyondLinks", () => {
           "top.txt",
         ]),
       ).toEqual(["real/link/a.txt", "real/link/sub/c.txt"]);
+      // A link the same patch removes is not an obstacle.
+      expect(await pathsBeyondLinks(root, ["real/link/a.txt"], new Set(["real/link"]))).toEqual([]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

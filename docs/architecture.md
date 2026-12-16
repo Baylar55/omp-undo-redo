@@ -228,7 +228,9 @@ it points at, and `git apply` writes and deletes through it without its "beyond 
 check firing. Before `git apply --check`, `applyPatch` (`snapshot/restore.ts`) passes every path
 the restore touches to `pathsBeyondLinks` (`snapshot/restore-scope.ts`), which `lstat`s each
 directory above it inside the worktree, once per directory (Node reports junctions as symlinks).
-Any link there makes the result `linked`: nothing is written, and the check-only probe of
+Any link there makes the result `linked`, unless the same patch deletes or replaces that symlink
+(a folder swapped for a link, or the reverse): then git unlinks it before writing below it. On
+`linked` nothing is written, and the check-only probe of
 `session/recovery.ts` does not count the restore as applicable. The path itself is not checked, so
 a tracked symlink is still restored as a link. A runner without `cwd` gets the worktree from
 `git rev-parse --show-toplevel`. The scan reads the disk once: a link created between it and

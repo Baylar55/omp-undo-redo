@@ -522,11 +522,16 @@ export const isApplied = (change: TreeChange) =>
  *  deletes through it without its "beyond a symbolic link" guard firing, so
  *  undoing a turn that created one deleted the files outside the worktree.
  *  Node's `lstat` reports junctions as symlinks. The path itself is not
- *  checked: a tracked symlink is restored as a link, never followed. Throws
- *  when an ancestor cannot be inspected, so an unknown is never applied. */
+ *  checked: a tracked symlink is restored as a link, never followed. A link in
+ *  `removedLinks` (symlink paths the same patch deletes or replaces) is gone
+ *  before anything is written below it, so such a path is not beyond a link
+ *  (if the unlink silently fails, git writes through it anyway: the check
+ *  after apply rolls back, but cannot recover what landed outside).
+ *  Throws when an ancestor cannot be inspected, so an unknown is never applied. */
 export async function pathsBeyondLinks(
   worktree: string,
   paths: readonly string[],
+  removedLinks: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
   const linked = new Map<string, Promise<boolean>>();
   const isLink = (directory: string) => {
@@ -547,8 +552,9 @@ export async function pathsBeyondLinks(
   const beyond: string[] = [];
   for (const path of paths) {
     for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) {
-      if (await isLink(path.slice(0, end))) {
-        beyond.push(path);
+      const ancestor = path.slice(0, end);
+      if (await isLink(ancestor)) {
+        if (!removedLinks.has(ancestor)) beyond.push(path);
         break;
       }
     }

@@ -347,7 +347,12 @@ async function applyPatch(
       worktree = top.code === 0 && !top.error ? outputLines(top.stdout)[0] : "";
       if (!worktree) return "failed";
     }
-    const linked = await pathsBeyondLinks(worktree, restoredFiles);
+    const removedLinks = new Set(
+      changes
+        .filter((change) => change.sourceMode === "120000" && change.targetMode !== "120000")
+        .map((change) => change.path),
+    );
+    const linked = await pathsBeyondLinks(worktree, restoredFiles, removedLinks);
     if (linked.length > 0) return { linkedFiles: linked };
     // A case-insensitive file system serves a case-only rename's old file
     // under the new name, so `git apply` (which checks every created path
@@ -504,14 +509,26 @@ async function applyPatch(
     // on disk (`D` only: a typechange is no plain unlink). A deleted path
     // whose case twin was served as the same file (`deferred`) is skipped: a
     // case-insensitive file system shows the new file under the old name.
+    // A directory in its place is not the deleted file (the same patch
+    // recreated the path as a folder), and a path below a link the patch
+    // created reads through that link: neither is checked.
     // Any error but "no such path" counts as still there: unknown is not gone.
     const twinned = new Set(deferred.map((path) => path.toLowerCase()));
+    const createdLinks = new Set(
+      changes.filter((change) => change.targetMode === "120000").map((change) => change.path),
+    );
+    const belowCreatedLink = (path: string) => {
+      for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) {
+        if (createdLinks.has(path.slice(0, end))) return true;
+      }
+      return false;
+    };
     let lingering = false;
     if (applied.code === 0) {
       for (const { path, status } of changes.filter(isApplied)) {
-        if (status !== "D" || twinned.has(path.toLowerCase())) continue;
+        if (status !== "D" || twinned.has(path.toLowerCase()) || belowCreatedLink(path)) continue;
         const gone = await lstat(join(worktree, path)).then(
-          () => false,
+          (stats) => stats.isDirectory(),
           (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR",
         );
         if (!gone) {
