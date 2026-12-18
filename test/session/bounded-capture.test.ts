@@ -412,6 +412,59 @@ describe("bounded capture lifecycle", () => {
     }
   });
 
+  it("bounds /undo's settle of a held turn by the capture deadline", async () => {
+    const cwd = await makeRepository();
+    const gate = Promise.withResolvers<void>();
+    let parkAdds = false;
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        if (parkAdds && args.includes("add")) await gate.promise;
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      return gated;
+    };
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, {
+        gitRunnerFactory: runner,
+        captureDeadlineMs: 200,
+        // Unbounded, the settle would wait this out and fail the < 5 s check.
+        finalizeDeadlineMs: 6_000,
+      });
+      const ctx = context(cwd, "slow-settle");
+      ctx.navigateTree = async (targetId) => {
+        ctx.leaf = targetId;
+        return { cancelled: false };
+      };
+      await pi.emit("session_start", ctx);
+      ctx.leaf = "p1";
+      await pi.emit("before_agent_start", ctx);
+      // Waits for the before-snapshot, so only the after-snapshot is slow.
+      await pi.emit("tool_call", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "turn 1\n");
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+      parkAdds = true;
+      const started = Date.now();
+      await pi.runCommand("undo", ctx);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(ctx.ui.notifications.at(-1)?.message).toContain("still being finalized");
+      expect(ctx.leaf).toBe("r1");
+      parkAdds = false;
+      gate.resolve();
+      await undoWhenSettled(pi, ctx);
+      expect(ctx.leaf).toBe("p1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      gate.resolve();
+      await rmRetry(cwd);
+    }
+  });
+
   /** git-add waits `delayMs` BEFORE reading the worktree, so a write landing
    *  in that window leaks into the snapshot (the slow-cold-capture case).
    *  Real delays: the race is between real git children and the handlers'

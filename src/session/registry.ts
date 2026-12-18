@@ -144,8 +144,12 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const idleBy = Date.now() + services.captureDeadlineMs;
     while (!typed.isIdle() && !services.flags.closing && Date.now() < idleBy) await sleep(50);
     // Idle with a turn still held for a continuation: it was skipped, or
-    // waits on async work. Record it before navigating past it.
-    await settleContinuation(services, typed);
+    // waits on async work. Record it before navigating past it. Bounded like
+    // the guards below: its after-snapshot alone may take the 25 s finalize
+    // deadline (every turn under Pi < 0.80.4), and it stays in `finalize`.
+    if (await timedOutAfter(settleContinuation(services, typed), services.captureDeadlineMs)) {
+      return { status: "finalizing" };
+    }
     // Read after the waits: the turn they waited on can be what moved the
     // session to a new id.
     const state = sessions.get(liveSessionId(services, typed));

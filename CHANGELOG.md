@@ -6,6 +6,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 ### Fixed
 
+- **`/undo` and `/redo` could freeze for up to 25 s after a turn.** A turn still held open for a continuation (every turn on Pi before 0.80.4) was recorded inside the command, which waited for its whole after-snapshot. In a large repository the command hung with no feedback instead of the documented 3 s. It now waits at most the capture deadline (3 s) for that turn and otherwise says the last turn is still being finalized; the snapshot finishes in the background.
+
 - **A long-running OMP process stopped expiring snapshots after its first minutes.** Retention ran once per process: each store's expiry was cached for the process lifetime and the all-stores sweep started only at the first session. An always-on OMP (or a remote host serving sessions) kept plaintext snapshots of files like `.env` past the promised retention. The sweep now repeats every 12 hours, or every quarter of the retention when that is shorter than two days (never more often than every 10 minutes).
 
 ## [1.8.1] - 2026-11-21
