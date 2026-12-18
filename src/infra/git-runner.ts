@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { GitRunner } from "../types.js";
+import type { GitRunError, GitRunner } from "../types.js";
 import { debugLog } from "./debug-log.js";
 
 const TERMINATION_GRACE_MS = 250;
@@ -43,7 +43,7 @@ type ChildResult = {
   stdout: string;
   stderr: string;
   code: number;
-  error?: "unavailable" | "timeout";
+  error?: GitRunError;
 };
 
 export interface GitRunnerDependencies {
@@ -286,7 +286,15 @@ async function runGit(
     if (forced) releaseStdio();
   });
   child.once("close", (code: number | null) => {
-    settle({ stdout, stderr, code: typeof code === "number" ? code : 1 });
+    // null: a signal ended the child, so its output is partial and the stand-in
+    // 1 must not read as "differences". shortcut: a Windows TerminateProcess
+    // from outside (Task Manager, `taskkill /F`) exits with a plain 1 and
+    // stays indistinguishable.
+    settle(
+      typeof code === "number"
+        ? { stdout, stderr, code }
+        : { stdout, stderr, code: 1, error: "killed" },
+    );
   });
   child.stdin.on("error", () => {});
   if (options?.input) options.input.pipe(child.stdin);

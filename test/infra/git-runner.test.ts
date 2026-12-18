@@ -118,6 +118,18 @@ describe("Git runner", () => {
     await expect(resultPromise).resolves.toMatchObject({ code: 0, error: "timeout" });
   });
 
+  it("flags a child a signal ended outside the runner as killed, not as exit 1", async () => {
+    const child = new FakeGitChild();
+    const resultPromise = runnerWithChild(child)(["diff", "--quiet"]);
+    child.emit("close", null, "SIGKILL");
+    await expect(resultPromise).resolves.toEqual({
+      stdout: "",
+      stderr: "",
+      code: 1,
+      error: "killed",
+    });
+  });
+
   it("settles once when error and close race after timeout", async () => {
     vi.useFakeTimers();
     const child = new FakeGitChild();
