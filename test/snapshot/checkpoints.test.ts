@@ -3188,6 +3188,19 @@ describe("history-safe Git checkpoints", () => {
         status: "conflict",
         conflictedFiles: ["new-file.txt"],
       });
+
+      // The drift probe itself failing (`diff --quiet` exits 128, not 1) is a
+      // git failure, not proof the worktree changed.
+      const failingProbe: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) =>
+          args.includes("diff") && args.includes("--quiet")
+            ? { stdout: "", stderr: "fatal: unable to read 0123abc", code: 128 }
+            : failingCheck(args, options),
+        { cwd: snap.cwd, env: snap.env },
+      );
+      expect(await applyCheckpoint(failingProbe, beforeHash, afterHash)).toEqual({
+        status: "failed",
+      });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

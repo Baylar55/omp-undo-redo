@@ -441,9 +441,10 @@ async function applyPatch(
         ],
         { env: probeEnv, timeoutMs: RESTORE_TIMEOUT_MS },
       );
-      if (tracked.error) return "failed";
+      // `diff --quiet` exits 1 on differences; anything else non-zero is git failing (missing object, unreadable file).
+      if (tracked.error || (tracked.code !== 0 && tracked.code !== 1)) return "failed";
       const conflict = { conflictedFiles: applyCheckPaths(check.stderr) };
-      if (tracked.code !== 0) return conflict;
+      if (tracked.code === 1) return conflict;
       if (check.stderr.includes("already exists in working directory")) return conflict;
       return "failed";
     }
