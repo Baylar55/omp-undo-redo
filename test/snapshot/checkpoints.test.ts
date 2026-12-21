@@ -3267,14 +3267,14 @@ describe("history-safe Git checkpoints", () => {
       const read = async (name: string) =>
         (await readFile(join(cwd, name), "utf8")).replaceAll("\r\n", "\n");
 
-      const failingApply = (mutate: () => Promise<void>): GitRunner =>
+      const failingApply = (mutate: () => Promise<void>, withCwd = true): GitRunner =>
         Object.assign(
           async (args: string[], options?: Parameters<GitRunner>[1]) => {
             if (!args.includes("apply") || args.includes("--check")) return snap(args, options);
             await mutate();
             return { stdout: "", stderr: "error: cannot write", code: 1 };
           },
-          { cwd: snap.cwd, env: snap.env },
+          withCwd ? { cwd: snap.cwd, env: snap.env } : { env: snap.env },
         );
 
       // Undo: apply deleted every patched path, then failed.
@@ -3285,6 +3285,23 @@ describe("history-safe Git checkpoints", () => {
             await rm(join(cwd, "second.txt"));
             await rm(join(cwd, "created.txt"));
           }),
+          afterHash,
+          beforeHash,
+        ),
+      ).toEqual({ status: "failed" });
+      expect(await read("tracked.txt")).toBe("turn\n");
+      expect(await read("second.txt")).toBe(lines("L1"));
+      expect(await read("created.txt")).toBe("created\n");
+
+      // The same through a runner without a cwd (a host's `gitRunnerFactory`):
+      // the rollback works in the worktree git names.
+      expect(
+        await applyCheckpoint(
+          failingApply(async () => {
+            await rm(join(cwd, "tracked.txt"));
+            await rm(join(cwd, "second.txt"));
+            await rm(join(cwd, "created.txt"));
+          }, false),
           afterHash,
           beforeHash,
         ),

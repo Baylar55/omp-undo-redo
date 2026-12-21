@@ -108,13 +108,12 @@ export async function applyCheckpoint(
  *  window cannot be locked, so an edit landing inside it is overwritten. */
 async function rollbackPartialApply(
   git: GitRunner,
+  worktree: string,
   sourceHash: string,
   changes: readonly TreeChange[],
   directory: string,
   config: readonly string[],
 ): Promise<void> {
-  const worktree = git.cwd;
-  if (!worktree) return;
   const timeoutMs = RESTORE_TIMEOUT_MS;
   const restore: string[] = [];
   const remove: string[] = [];
@@ -549,7 +548,7 @@ async function applyPatch(
       });
       return !checkout.error && checkout.code === 0 ? { restoredFiles } : "interrupted";
     }
-    await rollbackPartialApply(git, sourceHash, changes, tempDirectory, config).catch(
+    await rollbackPartialApply(git, worktree, sourceHash, changes, tempDirectory, config).catch(
       (error: unknown) => debugLog({ event: "restore-rollback-failed", error: String(error) }),
     );
     // Where the check above passed again: the worktree is back at the source
