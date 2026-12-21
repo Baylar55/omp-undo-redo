@@ -293,7 +293,15 @@ async function applyPatch(
     tempDirectory = await mkdtemp(join(tmpdir(), "omp-undo-redo-patch-"));
     const patchPath = join(tempDirectory, "checkpoint.patch");
     const restore = { timeoutMs: RESTORE_TIMEOUT_MS };
-    const ignoredPins = await shieldIgnoredPaths(git, sourceHash, targetHash, tempDirectory);
+    const targetChanges = await treeChanges(git, sourceHash, targetHash);
+    if (!targetChanges) return "failed";
+    const ignoredPins = await shieldIgnoredPaths(
+      git,
+      sourceHash,
+      targetHash,
+      targetChanges,
+      tempDirectory,
+    );
     if (!ignoredPins) return "failed";
     const effectiveTarget = await pinnedTree(
       git,
@@ -332,7 +340,11 @@ async function applyPatch(
     if (diff.code === 0) return { restoredFiles: [] };
     if (diff.code !== 1) return "failed";
     // Listed before applying: failing after the patch landed would misreport.
-    const changes = await treeChanges(git, sourceHash, effectiveTarget);
+    // Without pins the target is unchanged and already listed.
+    const changes =
+      effectiveTarget === targetHash
+        ? targetChanges
+        : await treeChanges(git, sourceHash, effectiveTarget);
     if (!changes) return "failed";
     const restoredFiles = changes.filter(isApplied).map((change) => change.path);
     // Before `--check` too: recovery's check-only probe must not call such a

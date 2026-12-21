@@ -6,6 +6,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 ### Changed
 
+- **Undo and redo run one `git diff-tree` fewer.** The check that keeps ignored files untouched listed the changed paths with its own `diff-tree` and parser. It now reads the list restore already makes, and restore lists again only when pinned paths change the target.
+
 - **Startup skips a git process for each recently used store.** The boot and shutdown sweep for stores whose project folder is gone ran one git per store before checking whether the store had been used in the last 24 hours, which rules eviction out anyway. Recently used stores are now skipped first; idle ones are checked as before.
 
 ### Fixed

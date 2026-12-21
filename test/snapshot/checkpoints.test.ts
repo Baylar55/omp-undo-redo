@@ -923,6 +923,38 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
+  it("diffs the two snapshots once for a restore with nothing pinned", async () => {
+    const { cwd, git, snap } = await makeRepo();
+    const diffTrees: string[][] = [];
+    const recording = Object.assign(
+      async (args: string[], options?: Parameters<GitRunner>[1]) => {
+        if (args.includes("diff-tree")) diffTrees.push(args);
+        return snap(args, options);
+      },
+      { cwd, env: snap.env },
+    ) satisfies GitRunner;
+    try {
+      await initializeBranch(git, cwd);
+      const pending = pendingCheckpoint(
+        await prepareBeforeTurn(snap, "one-diff-tree", defaultPool),
+      );
+      await writeFile(join(cwd, "added.txt"), "turn\n");
+      const checkpoint = completedCheckpoint(
+        await finishAfterTurn(snap, pending, null, null, defaultPool),
+      );
+
+      expect(
+        await applyCheckpoint(recording, checkpoint.afterHash, checkpoint.beforeHash),
+      ).toMatchObject({ status: "applied", restoredFiles: ["added.txt"] });
+      expect(diffTrees).toHaveLength(1);
+
+      await releaseCheckpoint(snap, checkpoint);
+      await releasePersistentSnapshotIndices(["one-diff-tree"]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(["info/exclude", "core.excludesFile"])(
     "keeps a pre-existing excluded file across undo/redo of a turn that edits %s",
     async (source) => {

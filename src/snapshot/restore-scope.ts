@@ -77,27 +77,21 @@ async function ignoredUnder(
  *  creating it collides with the file still on disk (redoing that turn).
  *  Returns the `--index-info` entries pinning those paths to their
  *  `sourceHash` state. No `.gitignore` change is needed for this (`git add -f`
- *  alone does it), so every added or deleted path is checked; a restore with
- *  neither costs one `diff-tree`. */
+ *  alone does it), so every added or deleted path of `changes` (the
+ *  `treeChanges` of the two snapshots) is checked; with neither, this check
+ *  runs no git. */
 export async function shieldIgnoredPaths(
   git: GitRunner,
   sourceHash: string,
   targetHash: string,
+  changes: readonly TreeChange[],
   directory: string,
 ): Promise<string[] | null> {
-  const changes = await invoke(git, ["diff-tree", "-r", "-z", sourceHash, targetHash], {
-    timeoutMs: RESTORE_TIMEOUT_MS,
-  });
-  if (changes.error || changes.code !== 0) return null;
-  // Raw records: ":<srcmode> <dstmode> <srcsha> <dstsha> <status>\0<path>\0".
   // The source mode/sha of an added path are zeros, which `--index-info` reads
   // as "remove", so one entry format pins both directions.
-  const fields = changes.stdout.split("\0");
   const deleted = new Map<string, string>();
   const added = new Map<string, string>();
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const [sourceMode, , sourceSha, , status] = fields[index]!.slice(1).split(" ");
-    const path = fields[index + 1]!;
+  for (const { sourceMode, sourceSha, status, path } of changes) {
     if (status === "D") deleted.set(path, `${sourceMode} ${sourceSha}`);
     else if (status === "A") added.set(path, `${sourceMode} ${sourceSha}`);
   }
