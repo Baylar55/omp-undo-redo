@@ -1,4 +1,4 @@
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { writeJsonAtomic } from "../infra/fs.js";
 import { pruneStaleHeartbeats, sessionHeartbeatIsFresh } from "./liveness.js";
@@ -134,8 +134,9 @@ export async function expireGitSessionHistories(
     // without this process knowing. A fresh heartbeat protects it here.
     if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;
 
-    // Unparseable, non-object, or undated metadata ages by file mtime so a
-    // corrupt file cannot pin its refs forever. A stat failure keeps the session.
+    // Unparseable, non-object, undated, or future-dated metadata (written while
+    // the clock ran ahead) ages by file mtime so a corrupt file cannot pin its
+    // refs forever. A stat failure keeps the session.
     let lastAccessedAtMs = Number.NaN;
     try {
       const parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
@@ -147,10 +148,18 @@ export async function expireGitSessionHistories(
     } catch {
       // fall through to mtime
     }
-    if (Number.isNaN(lastAccessedAtMs)) {
+    const now = Date.now();
+    if (Number.isNaN(lastAccessedAtMs) || lastAccessedAtMs > now) {
       try {
         lastAccessedAtMs = (await stat(filePath)).mtimeMs;
       } catch {
+        continue;
+      }
+      // The same fast clock stamped the mtime: restart its age from now, so
+      // the file expires a retention window after the clock was corrected.
+      if (lastAccessedAtMs > now) {
+        const reset = new Date(now);
+        await utimes(filePath, reset, reset).catch(() => undefined);
         continue;
       }
     }
@@ -194,6 +203,9 @@ export async function expireGitSessionHistories(
   if (refsBySession) {
     for (const [sessionHash, refs] of refsBySession) {
       if (jsonHashes.has(sessionHash) || getActive().has(sessionHash)) continue;
+      // shortcut: a commit dated in the future (clock ran ahead) pins its refs
+      // until real time passes it; commit dates cannot be reset like mtimes.
+      // Upgrade if fast clocks prove common: age such sets from first sighting.
       if (refs.some(({ committedAtMs }) => committedAtMs === null || committedAtMs > cutoff))
         continue;
       if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;

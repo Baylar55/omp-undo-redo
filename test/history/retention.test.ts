@@ -218,6 +218,37 @@ describe("expireGitSessionHistories", () => {
     expect((await stat(tombstonePath(repository, "stale-corrupt"))).isFile()).toBe(true);
   });
 
+  it("ages a future lastAccessedAt by mtime, resetting a future mtime to now", async () => {
+    const gitDir = await temporaryDirectory("git-expire-future-");
+    const repository: GitRepository = {
+      worktree: gitDir,
+      gitDir,
+      commonDir: gitDir,
+      storeDir: gitDir,
+    };
+    const historyFile = historyPath(repository, "future-dated");
+    await mkdir(join(gitDir, "omp-undo-redo", "history"), { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    await writeFile(
+      historyFile,
+      JSON.stringify({ lastAccessedAt: new Date(Date.now() + 365 * day).toISOString() }),
+    );
+    const dummyGit: GitRunner = async () => ({ stdout: "", stderr: "", code: 0 });
+
+    // Future mtime too (same fast clock): kept, but its age restarts from now.
+    const yearAhead = (Date.now() + 365 * day) / 1000;
+    await utimes(historyFile, yearAhead, yearAhead);
+    await expireGitSessionHistories(repository, dummyGit, 30, new Set());
+    expect((await stat(historyFile)).mtimeMs).toBeLessThanOrEqual(Date.now());
+
+    // Once that mtime is stale, the future lastAccessedAt no longer pins it.
+    const fortyDaysAgo = (Date.now() - 40 * day) / 1000;
+    await utimes(historyFile, fortyDaysAgo, fortyDaysAgo);
+    await expireGitSessionHistories(repository, dummyGit, 30, new Set());
+    await expect(stat(historyFile)).rejects.toThrow();
+    expect((await stat(tombstonePath(repository, "future-dated"))).isFile()).toBe(true);
+  });
+
   it("falls back to file mtime when lastAccessedAt is missing (v1 schema)", async () => {
     const gitDir = await temporaryDirectory("git-expire-v1-fallback-");
     const repository: GitRepository = {

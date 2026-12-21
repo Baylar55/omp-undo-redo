@@ -143,6 +143,19 @@ export function releaseSessionHeartbeat(historyDir: string, sessionHash: string)
   });
 }
 
+/** Whether a marker or temp was written within the TTL. A future mtime
+ *  (stamped while the clock ran ahead) is reset to now, so the file ages from
+ *  the clock's correction instead of reading fresh forever. */
+async function beatRecently(path: string, mtimeMs: number): Promise<boolean> {
+  const now = Date.now();
+  if (mtimeMs > now) {
+    const reset = new Date(now);
+    await utimes(path, reset, reset).catch(() => undefined);
+    return true;
+  }
+  return now - mtimeMs < ACTIVE_HEARTBEAT_TTL_MS;
+}
+
 export async function sessionHeartbeatIsFresh(
   historyDir: string,
   sessionHash: string,
@@ -150,7 +163,7 @@ export async function sessionHeartbeatIsFresh(
   const path = activeHeartbeatPath(historyDir, sessionHash);
   try {
     const metadata = await stat(path);
-    if (Date.now() - metadata.mtimeMs < ACTIVE_HEARTBEAT_TTL_MS) return true;
+    if (await beatRecently(path, metadata.mtimeMs)) return true;
   } catch (error) {
     // Only a missing marker proves no owner; any other error may hide one.
     const code = (error as NodeJS.ErrnoException).code;
@@ -176,7 +189,7 @@ export async function pruneStaleHeartbeats(historyDir: string): Promise<void> {
     try {
       const metadata = await stat(path);
       if (!metadata.isFile()) continue;
-      if (Date.now() - metadata.mtimeMs < ACTIVE_HEARTBEAT_TTL_MS) continue;
+      if (await beatRecently(path, metadata.mtimeMs)) continue;
       // No reader ever opens a temp, so age alone proves its writer died mid-write.
       if (temporary || !(await ownerIsAlive(path))) {
         await rm(path, { force: true }).catch(() => undefined);
