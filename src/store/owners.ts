@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, utimes } from "node:fs/promises";
 import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { GitRepository, GitRunner, GitCommandResult, OwnershipMode } from "../types.js";
 import { parseRefLines } from "../infra/git-parse.js";
 import type { RefSpec } from "../infra/git-parse.js";
-import { writeExclusive } from "../infra/fs.js";
+import { renameWithRetry, writeExclusive } from "../infra/fs.js";
 import { deleteRefsBatched, markGcPending } from "./refs.js";
 import { isCanonicalUuid } from "./host-identity.js";
 import type { HostIdentity } from "./host-identity.js";
@@ -200,7 +200,7 @@ async function publishLease(
       ))
     )
       return false;
-    await rename(temporary, finalPath);
+    await renameWithRetry(temporary, finalPath);
     return true;
   } catch {
     return false;
