@@ -58,6 +58,8 @@ async function listHistoryRefs(
   }
 }
 
+/** One atomic batch per session, not `deleteRefsBatched`: its halving would
+ *  delete the rest of a session whose owner just moved one of its refs. */
 async function deleteHistoryRefs(
   git: GitRunner,
   repository: GitRepository,

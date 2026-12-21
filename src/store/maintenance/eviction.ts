@@ -1,10 +1,10 @@
-import { readdir, realpath, rename, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { refusedPrivateWorkspace } from "../private-store.js";
 import type { CwdGitRunnerFactory } from "../../types.js";
 import { canonicalCwd, storeRootDirectory } from "../../infra/paths.js";
-import { RETRY_DELAY_MS, removeDirWithRetry } from "../../infra/fs.js";
+import { RETRY_DELAY_MS, removeDirWithRetry, renameWithRetry } from "../../infra/fs.js";
 import {
   STORE_HOST_KEY,
   STORE_VOLUME_KEY,
@@ -256,16 +256,8 @@ export async function evictStalePrivateRepos(
         continue;
       }
       if (await fresh()) continue;
-      const trashPath = `${path}.evicted-${now}`;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        try {
-          await rename(path, trashPath);
-          break;
-        } catch {
-          if (attempt === 4) break; // Stranded until a later sweep.
-          await sleep(RETRY_DELAY_MS);
-        }
-      }
+      // A failed rename strands the repo until a later sweep (the catch below).
+      await renameWithRetry(path, `${path}.evicted-${now}`);
     } catch {
       // Unreadable repo: leave it for a later sweep.
     }

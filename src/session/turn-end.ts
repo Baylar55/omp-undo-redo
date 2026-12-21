@@ -56,17 +56,6 @@ function beginFinalizeTurn(
         // it finalizes its own checkpoint instead of a later turn's.
         handlerRelease();
         await ready;
-        await finalizeTurn(
-          services,
-          typed,
-          state,
-          sessionId,
-          capture,
-          leafId,
-          turnStartLeaf,
-          turnSequence,
-        );
-        return;
       }
       await finalizeTurn(
         services,

@@ -51,17 +51,17 @@ export async function writeExclusive(path: string, contents: string): Promise<bo
  *  open for a moment. */
 export const RETRY_DELAY_MS = 200;
 
-export async function removeDirWithRetry(path: string): Promise<boolean> {
+/** Best-effort recursive remove. Not `rm`'s `maxRetries`: Bun, which runs OMP
+ *  extensions, ignores it and fails on the first EBUSY/EPERM. */
+export async function removeDirWithRetry(path: string): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
       await rm(path, { recursive: true, force: true });
-      return true;
+      return;
     } catch {
-      if (attempt === 4) return false;
-      await sleep(RETRY_DELAY_MS);
+      if (attempt < 4) await sleep(RETRY_DELAY_MS);
     }
   }
-  return false;
 }
 
 /** Rename, retried while Windows refuses it because another handle (an
