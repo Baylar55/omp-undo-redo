@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { historyPath } from "../../src/history/layout.js";
+import { parseHistory } from "../../src/history/codec.js";
 import { SessionHistoryStore } from "../../src/history/store.js";
 import type { GitRepository, GitRunner, SessionEntryLike } from "../../src/types.js";
 
@@ -141,6 +142,54 @@ describe("history codec", () => {
       }),
     ).rejects.toThrow("refusing to overwrite");
     expect(await readFile(path, "utf8")).toBe(content);
+  });
+});
+
+describe("parseHistory ref names", () => {
+  const sessionId = "ref-name-session";
+  const hash = createHash("sha256").update(sessionId).digest("hex");
+  const prefix = `refs/omp-undo-redo/history/${hash}/`;
+  const objectId = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
+  const repository: GitRepository = { worktree: "w", gitDir: "g", commonDir: "g", storeDir: "s" };
+  const parse = (checkpointId: string, suffix = "") => {
+    const before = `${prefix}${checkpointId}/before${suffix}`;
+    return parseHistory(
+      {
+        schemaVersion: 3,
+        sessionHash: hash,
+        repository,
+        checkpoints: [
+          {
+            kind: "git",
+            beforeHash: objectId,
+            afterHash: objectId,
+            beforeRef: before,
+            afterRef: before.replace(/\/before$/, "/after"),
+            parentLeafId: null,
+            leafId: "r1",
+          },
+        ],
+        currentIndex: 0,
+      },
+      sessionId,
+      repository,
+    );
+  };
+
+  it("accepts current and older checkpoint ids", () => {
+    expect(parse("0123456789abcdef")).not.toBeNull();
+    expect(parse("123e4567-e89b-42d3-a456-426614174000")).not.toBeNull();
+  });
+
+  it("rejects a ref name that would inject update-ref --stdin commands", () => {
+    expect(
+      parse(`x\ndelete refs/omp-undo-redo/v2/o/c/before ${objectId}\nupdate ${prefix}y`),
+    ).toBeNull();
+    expect(parse(`x ${objectId}`)).toBeNull();
+    expect(parse("a/b")).toBeNull();
+    expect(parse("")).toBeNull();
+    // `$` must not match before a trailing newline (the afterRef replace misses it too).
+    expect(parse("0123456789abcdef", "\n")).toBeNull();
   });
 });
 

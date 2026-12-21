@@ -23,6 +23,11 @@ export const GIT_OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
 export const HASH = /^[0-9a-f]{64}$/;
 
+/** What follows the session's history ref prefix: one checkpoint id (16 hex
+ *  today, a UUID from older versions). Hand-edited names must never carry a
+ *  space or newline into an `update-ref --stdin` batch. */
+const HISTORY_REF_TAIL = /^[0-9a-z-]+\/before$/;
+
 /** A git checkpoint as stored: the repository is the live one, never persisted per row. */
 export type StoredGitCheckpoint = Omit<GitCheckpoint, "repository">;
 
@@ -151,7 +156,7 @@ function isGitCheckpoint(
     GIT_OBJECT_ID.test(candidate.afterHash) &&
     typeof candidate.beforeRef === "string" &&
     candidate.beforeRef.startsWith(refPrefix) &&
-    candidate.beforeRef.endsWith("/before") &&
+    HISTORY_REF_TAIL.test(candidate.beforeRef.slice(refPrefix.length)) &&
     typeof candidate.afterRef === "string" &&
     candidate.afterRef === candidate.beforeRef.replace(/\/before$/, "/after") &&
     isNullableString(candidate.parentLeafId) &&
