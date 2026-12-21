@@ -4,6 +4,10 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Startup skips a git process for each recently used store.** The boot and shutdown sweep for stores whose project folder is gone ran one git per store before checking whether the store had been used in the last 24 hours, which rules eviction out anyway. Recently used stores are now skipped first; idle ones are checked as before.
+
 ### Fixed
 
 - **`/undo` and `/redo` could freeze for up to 25 s after a turn.** A turn still held open for a continuation (every turn on Pi before 0.80.4) was recorded inside the command, which waited for its whole after-snapshot. In a large repository the command hung with no feedback instead of the documented 3 s. It now waits at most the capture deadline (3 s) for that turn and otherwise says the last turn is still being finalized; the snapshot finishes in the background.

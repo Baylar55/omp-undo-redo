@@ -375,6 +375,29 @@ describe("private-repo housekeeping", () => {
     }
   });
 
+  it("skips a recently used store without starting git", async () => {
+    // Every eviction branch needs an idle repo, so a fresh store must not pay
+    // the per-store git spawn that reads its source, even with that source gone.
+    await withHermeticStore(async (reposDir) => {
+      const repoEntry = `${"d".repeat(64)}.git`;
+      const gitDir = join(reposDir, repoEntry);
+      await mkdir(gitDir, { recursive: true });
+      await createGitRunner(reposDir)([
+        "config",
+        "--file",
+        join(gitDir, "config"),
+        "core.worktree",
+        join(tmpdir(), `omp-undo-redo-gone-${randomUUID()}`),
+      ]);
+      const gitRunnerFactory = vi.fn((cwd: string, env?: Record<string, string>) =>
+        createGitRunner(cwd, env ? { env } : undefined),
+      );
+      await evictStalePrivateRepos(gitRunnerFactory, () => false);
+      expect(gitRunnerFactory).not.toHaveBeenCalled();
+      expect(await readdir(reposDir)).toEqual([repoEntry]);
+    });
+  });
+
   it("evicts a repo whose gc.pid is crash debris older than the idle cutoff", async () => {
     await withHermeticStore(async (reposDir) => {
       // Fabricate a minimal abandoned repo: the sweep consumes only the

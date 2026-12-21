@@ -206,6 +206,14 @@ export async function evictStalePrivateRepos(
       const storeHost = config.get(STORE_HOST_KEY);
       if (storeHost !== undefined && storeHost !== host) continue;
       const volume = config.get(STORE_VOLUME_KEY);
+      // Every branch below evicts only an idle repo, so a recently touched
+      // one is skipped before the git spawn in `storeSource`. Checked again
+      // before the rename: activity may start during the source checks.
+      const fresh = async (): Promise<boolean> => {
+        const lastActivity = await lastActivityMs(path);
+        return lastActivity === null || now - lastActivity < EVICTION_IDLE_CUTOFF_MS;
+      };
+      if (await fresh()) continue;
       const found = await storeSource(reposDir, path, gitRunnerFactory);
       if (found) {
         const source = found.path;
@@ -247,8 +255,7 @@ export async function evictStalePrivateRepos(
         // kept until its repository relaunches; its source is unknowable.
         continue;
       }
-      const lastActivity = await lastActivityMs(path);
-      if (lastActivity === null || now - lastActivity < EVICTION_IDLE_CUTOFF_MS) continue;
+      if (await fresh()) continue;
       const trashPath = `${path}.evicted-${now}`;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
