@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { rm, utimes } from "node:fs/promises";
 import type { GitRepository, SnapshotIndexLease } from "../types.js";
 import { checkpointNamespace } from "../infra/paths.js";
 
@@ -107,6 +107,19 @@ export class IndexLeasePool {
       this.leasesInUse.set(lease, key);
     }
     return lease;
+  }
+
+  /** Bumps every lease directory's mtime, idle or checked out, so no
+   *  process's `sweepOrphanTempIndexes` takes a live session's index for a
+   *  crash orphan however long the session idles. */
+  async touchLeases(): Promise<void> {
+    const now = new Date();
+    await Promise.all(
+      [...this.persistentSnapshotIndices.values(), ...this.leasesInUse.keys()].map((lease) =>
+        // A lease released meanwhile has no directory left to touch.
+        utimes(lease.directory, now, now).catch(() => undefined),
+      ),
+    );
   }
 
   markLeaseInUse(lease: SnapshotIndexLease, key: string): void {

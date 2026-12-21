@@ -71,6 +71,8 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   // there is a cache entry, not liveness.
   const HEARTBEAT_INTERVAL_MS = 10 * 60 * 1000;
   const heartbeatTimer = setInterval(() => {
+    // Index lease dirs too: the temp sweep deletes ones untouched for 24h.
+    void services.leasePool.touchLeases();
     const tracked = new Set<string>([
       ...[...sessions].flatMap(([id, s]) => (s.navigation === undefined ? [] : [id])),
       ...[...sessions].flatMap(([id, s]) => (s.initialization === undefined ? [] : [id])),

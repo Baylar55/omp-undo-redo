@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as HistoryLiveness from "../../src/history/liveness.js";
@@ -107,6 +107,14 @@ describe("leaving a session", () => {
       const idle = [...pool["persistentSnapshotIndices"].values()];
       expect(idle).toHaveLength(1);
       expect(existsSync(idle[0]!.directory)).toBe(true);
+      // The heartbeat refreshes the idle index's folder. Backdated inside the
+      // 24h sweep cutoff so a parallel worker's temp sweep cannot delete it.
+      const stale = new Date(Date.now() - 60 * 60 * 1000);
+      await utimes(idle[0]!.directory, stale, stale);
+      heartbeatTick();
+      await vi.waitFor(async () => {
+        expect((await stat(idle[0]!.directory)).mtimeMs).toBeGreaterThan(stale.getTime());
+      });
 
       await pi.emit("session_before_switch", ctx);
       liveId = "new-b";

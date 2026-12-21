@@ -12,6 +12,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 ### Fixed
 
+- **A session idle for over 24 hours lost its reusable snapshot index.** Another OMP starting up deletes temp index folders untouched for 24 hours, and nothing touched the folder of a live but idle session. Its next turn then rebuilt the index from scratch, a slow snapshot in a large repository. A running OMP now touches its index folders every 10 minutes.
+
 - **`/undo` and `/redo` could freeze for up to 25 s after a turn.** A turn still held open for a continuation (every turn on Pi before 0.80.4) was recorded inside the command, which waited for its whole after-snapshot. In a large repository the command hung with no feedback instead of the documented 3 s. It now waits at most the capture deadline (3 s) for that turn and otherwise says the last turn is still being finalized; the snapshot finishes in the background.
 
 - **Linux/macOS: a timed-out git left its child processes running.** A git command past its deadline was stopped with a signal to git alone. A store gc past its 15-minute ceiling died, but its repack kept writing the store after gc had released its lock, so the next gc could repack the same store at the same time. On Linux and macOS each git command now runs in its own process group and a timeout stops the whole group, as Windows already did. A side effect there: a gc running when the terminal closes is no longer killed with it; it dies on its next write to the closed output pipe instead.

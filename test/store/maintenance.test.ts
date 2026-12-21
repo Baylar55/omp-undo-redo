@@ -44,6 +44,8 @@ import {
   releaseRefs,
 } from "../../src/store/refs.js";
 import { removeStalePackedRefsLock } from "../../src/store/maintenance/gc.js";
+import { sweepOrphanTempIndexes } from "../../src/store/maintenance/temp-sweep.js";
+import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
 
 const testStoreRoot = join(tmpdir(), `omp-undo-redo-gc-store-${process.pid}`);
 process.env.OMP_UNDO_REDO_STORE_DIR = testStoreRoot;
@@ -347,6 +349,34 @@ describe("private-repo housekeeping", () => {
       }
     });
   }, 30000);
+
+  it("temp sweep spares index leases, idle or in use, once their pool touched them", async () => {
+    const pool = new IndexLeasePool();
+    const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    const leases = await Promise.all(
+      ["idle", "in-use"].map(async (key) => {
+        const directory = await mkdtemp(join(tmpdir(), `omp-undo-redo-index-${key}-lease-`));
+        const lease = { directory, indexPath: join(directory, "index"), baseTree: "0".repeat(40) };
+        pool.markLeaseInUse(lease, key);
+        return lease;
+      }),
+    );
+    try {
+      await pool.returnLeaseToPool(leases[0]);
+      for (const { directory } of leases) await utimes(directory, stale, stale);
+      await pool.touchLeases();
+      for (const { directory } of leases) {
+        expect((await stat(directory)).mtimeMs).toBeGreaterThan(stale.getTime());
+      }
+      await sweepOrphanTempIndexes();
+      for (const { directory } of leases) expect((await stat(directory)).isDirectory()).toBe(true);
+    } finally {
+      pool.dispose();
+      await Promise.all(
+        leases.map(({ directory }) => rm(directory, { recursive: true, force: true })),
+      );
+    }
+  });
 
   it("keeps a freshly captured repo even when its workspace has vanished", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-fresh-"));
