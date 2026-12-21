@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest published version is supported. The extension requires OMP 18.3.2 or later (which runs it under Bun), or Pi with Node.js 20 or newer. It is type-checked against OMP 18.3.2's type definitions, and its test suite runs on Node.js 20, 22 and 24 and Bun 1.3.14 against a stand-in host, not a running OMP or Pi.
+Only the latest published version is supported. The extension requires OMP 18.3.2 or later (which runs it under Bun), or Pi with Node.js 20 or newer. It is type-checked against the OMP version in its dev dependencies, and its test suite runs on Node.js 20, 22 and 24 and on Bun 1.3.14 and the latest Bun against a stand-in host, not a running OMP or Pi.
 
 ## Reporting a vulnerability
 

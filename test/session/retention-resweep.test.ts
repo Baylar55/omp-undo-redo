@@ -97,7 +97,8 @@ describe("periodic retention re-sweep", () => {
       await expect(access(tombstone)).rejects.toThrow();
 
       await resweepRetention(longLived);
-      await expect(access(tombstone)).resolves.toBeUndefined();
+      // Bun resolves access() with null, Node with undefined: just require it not to reject.
+      await access(tombstone);
 
       await longLivedApi.emit("session_shutdown", liveCtx);
     } finally {
