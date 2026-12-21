@@ -201,6 +201,9 @@ async function runGit(
       cwd,
       env,
       windowsHide: true,
+      // POSIX: lead a new process group for `signalChild`. On Windows
+      // `detached` would mean a new console instead.
+      detached: process.platform !== "win32",
     });
   } catch (error) {
     resolve({
@@ -240,25 +243,42 @@ async function runGit(
     child.stdout.destroy();
     child.stderr.destroy();
   };
+  /** POSIX: signals the child's whole process group (`detached`), which
+   *  `kill()` alone would leave running: gc's repack keeps writing the store
+   *  after gc released `gc.pid`, so the next gc would repack alongside it.
+   *  The group outlives its leader, so this still reaches descendants once
+   *  git itself has exited. */
+  const signalChild = (signal: NodeJS.Signals) => {
+    if (process.platform === "win32" || child.pid === undefined) {
+      child.kill(signal);
+      return;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The group is gone (a no-op below), git never led one, or EPERM.
+      child.kill(signal);
+    }
+  };
   const terminate = () => {
     if (settled) return;
     timedOut = true;
     // Kill the tree: the child may be the launcher (Git\cmd\git.exe), which
     // starts the real git.exe with inherited pipes, and git itself may run
-    // hooks or alias shells; `kill()` would end only the direct child. /T
-    // must walk the tree while that child is alive.
+    // hooks, alias shells or gc's repack; `kill()` would end only the direct
+    // child. /T must walk the tree while that child is alive.
     if (process.platform === "win32" && child.pid !== undefined && !exited) {
       spawn(TASKKILL, ["/PID", String(child.pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       }).once("error", () => {});
     } else {
-      child.kill();
+      signalChild("SIGTERM");
     }
     graceTimer = setTimeout(() => {
       if (settled) return;
       forced = true;
-      child.kill("SIGKILL");
+      signalChild("SIGKILL");
       if (exited) releaseStdio();
     }, dependencies.terminationGraceMs ?? TERMINATION_GRACE_MS);
   };

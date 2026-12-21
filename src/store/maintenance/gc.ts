@@ -23,10 +23,11 @@ const PRIVATE_GC_TIMEOUT_MS = 15 * 60 * 1000;
 const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
 
 /** A `packed-refs.lock` from a git killed during pack-refs (a gc past its
- *  ceiling, or dying with the terminal): git never removes it, and while it
- *  stands every ref deletion and every gc fails, so refs and objects grow
- *  without limit. A live holder keeps it for seconds; one older than twice
- *  the gc ceiling is debris, deleted like setup's stale `config.lock`. */
+ *  ceiling, or on Windows dying with the terminal): git never removes it,
+ *  and while it stands every ref deletion and every gc fails, so refs and
+ *  objects grow without limit. A live holder keeps it for seconds; one older
+ *  than twice the gc ceiling is debris, deleted like setup's stale
+ *  `config.lock`. */
 export async function removeStalePackedRefsLock(storeDir: string): Promise<void> {
   const lock = join(storeDir, "packed-refs.lock");
   const info = await stat(lock).catch(() => null);
@@ -66,10 +67,10 @@ async function runPrivateGc(
     // Git mode: the prune and gc below would drop the store's copies of
     // objects the user's repository also holds.
     await pinStoreObjects(git, repository, PRIVATE_GC_TIMEOUT_MS);
-    // gc prunes only after its repack. A repack that outruns the ceiling
-    // (or dies with the terminal) is hard-killed on Windows, so its prune
-    // never runs: expired snapshots stay on disk and every attempt leaves a
-    // multi-GB `tmp_pack_*` behind (#101). The same prune run alone needs
+    // gc prunes only after its repack. A repack that outruns the ceiling (or
+    // on Windows dies with the terminal) is killed with its whole tree, so its
+    // prune never runs: expired snapshots stay on disk and every attempt leaves
+    // a multi-GB `tmp_pack_*` behind (#101). The same prune run alone needs
     // no repack, and also deletes `tmp_*` leftovers past the window.
     const pruned = await git(["prune", `--expire=${PRIVATE_SWEEP_PRUNE}`], {
       timeoutMs: PRIVATE_GC_TIMEOUT_MS,

@@ -4,6 +4,7 @@ import { copyFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitRunner, DEFAULT_TIMEOUT_MS } from "../../src/infra/git-runner.js";
 
@@ -213,6 +214,35 @@ describe("Git runner", () => {
     expect(result.error).toBe("timeout");
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 15_000);
+
+  it.skipIf(process.platform === "win32")(
+    "kills the descendants of a timed-out git, not only git itself",
+    async () => {
+      // Regression: SIGTERM reached git alone, so a child git leaves running
+      // when it dies (gc's repack) kept going. The alias shell's background
+      // job stands in for that repack.
+      const git = await runnerInTempRepo();
+      const dir = await mkdtemp(join(tmpdir(), "omp-runner-orphan-"));
+      try {
+        const started = join(dir, "started");
+        const done = join(dir, "done");
+        const result = await git(
+          ["-c", `alias.wedge=!(touch '${started}'; sleep 2; touch '${done}') & wait`, "wedge"],
+          { timeoutMs: 1_000 },
+        );
+        expect(result.error).toBe("timeout");
+        // Else a git too slow to reach the alias passes without an orphan.
+        await expect(stat(started)).resolves.toBeDefined();
+        // Real wait: the orphan is a separate OS process, out of fake timers'
+        // reach; it would create `done` 2 s after it started.
+        await sleep(2_000);
+        await expect(stat(done)).rejects.toThrow();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    10_000,
+  );
 
   it.runIf(process.platform === "win32")(
     "never runs a git.exe from the working directory when the direct probe fails",

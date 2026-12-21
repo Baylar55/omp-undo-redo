@@ -353,8 +353,8 @@ in a repository and its linked worktrees, shares the store, so another one may b
 
 Every full gc (the sweep's, and a Git-mode store's) is preceded by a standalone
 `git prune --expire=1.hour.ago`: gc prunes only after it repacks, so a store whose repack never
-finishes (killed at its 15-minute ceiling, or with the terminal) still has its expired snapshots
-and the stale `tmp_*` files of killed repacks deleted.
+finishes (killed at its 15-minute ceiling, or on Windows with the terminal) still has its expired
+snapshots and the stale `tmp_*` files of killed repacks deleted.
 
 `git prune` never deletes packed objects, so every deletion of a store's refs (expiry, redo
 invalidation, a discarded capture, stale-owner cleanup) first writes
