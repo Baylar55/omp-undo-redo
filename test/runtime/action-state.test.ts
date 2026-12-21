@@ -15,7 +15,6 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import "../../src/infra/compat.js";
 import { RuntimeActionStateStore } from "../../src/runtime/action-state.js";
 import { reapStaleRuntimes } from "../../src/runtime/reaper.js";
 import type { NavigationState } from "../../src/types.js";

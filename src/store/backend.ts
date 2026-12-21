@@ -1,6 +1,5 @@
 import { createGitRunner } from "../infra/git-runner.js";
 import { ensurePrivateGitRepository, refusedPrivateWorkspace } from "./private-store.js";
-import { migrateLegacySnapshots } from "./maintenance/legacy.js";
 import type {
   CwdGitRunnerFactory,
   DiscoveredRepository,
@@ -83,8 +82,7 @@ async function resolvePrivateGit(
   return null;
 }
 
-/** Git mode: binds the worktree to its snapshot store, moving any snapshots an
- *  earlier version left in the user's `.git` into it first. */
+/** Git mode: binds the worktree to its snapshot store. */
 function startGitStore(
   found: DiscoveredRepository,
   gitRunnerFactory: CwdGitRunnerFactory,
@@ -95,9 +93,6 @@ function startGitStore(
       const storeDir = await ensureGitSnapshotStore(gitRunnerFactory, found, storeRootDirectory());
       if (!storeDir) return false;
       const repository: GitRepository = { ...found, storeDir };
-      await migrateLegacySnapshots(gitRunnerFactory(found.worktree), repository).catch(
-        () => undefined,
-      );
       entry.repository = repository;
       // Rooted at the worktree, not at `cwd`: `git apply` silently ignores
       // patched paths outside its working directory, so a session started in

@@ -4,6 +4,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 ## [Unreleased]
 
+**Downgrade-safe.** Rolling back to 1.8.1 is safe: this release stores history and snapshots in the same format and places, and 1.8.1 again moves any snapshots that 1.6.4 or earlier left in a repository.
+
 ### Changed
 
 - **Undo and redo run one `git diff-tree` fewer.** The check that keeps ignored files untouched listed the changed paths with its own `diff-tree` and parser. It now reads the list restore already makes, and restore lists again only when pinned paths change the target.
@@ -19,6 +21,30 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 - **Linux/macOS: a timed-out git left its child processes running.** A git command past its deadline was stopped with a signal to git alone. A store gc past its 15-minute ceiling died, but its repack kept writing the store after gc had released its lock, so the next gc could repack the same store at the same time. On Linux and macOS each git command now runs in its own process group and a timeout stops the whole group, as Windows already did. A side effect there: a gc running when the terminal closes is no longer killed with it; it dies on its next write to the closed output pipe instead.
 
 - **A long-running OMP process stopped expiring snapshots after its first minutes.** Retention ran once per process: each store's expiry was cached for the process lifetime and the all-stores sweep started only at the first session. An always-on OMP (or a remote host serving sessions) kept plaintext snapshots of files like `.env` past the promised retention. The sweep now repeats every 12 hours, or every quarter of the retention when that is shorter than two days (never more often than every 10 minutes).
+
+### Removed
+
+- **Breaking: Node.js 22 or newer is required.** `engines.node` is now `>=22` and the `Promise.withResolvers` polyfill for Node 20 is gone. Node 20 reached end of life in April 2026, and Pi itself has required Node 22.19 since 0.75.5. OMP runs extensions under Bun and is not affected. A Pi still on Node 20 should stay on 1.8.x.
+
+- **Breaking: the package entry exports only the extension.** The deprecated `readRetentionDays` and `resolveBackend` exports, internal helpers, are gone. The default export and the `OmpUndoRedoDependencies` type are unchanged.
+
+- **Breaking: the package-root `index.js` is gone.** It only re-exported `dist/index.js` for loaders that skip the `omp`/`pi` manifest in `package.json`. None of the supported hosts does: OMP 18.3.2+ (and even OMP 16.5.2, current when 1.0.11 added the file) and every Pi with an extension loader read that manifest first, and its entry is `./dist/index.js` (as are `main` and `exports`), so installs through OMP or Pi are unaffected. A settings entry that names `omp-undo-redo/index.js` directly must name the package folder or `dist/index.js` instead.
+
+- **Breaking: snapshots that 1.6.4 and earlier left in a repository are no longer moved out of it.** 1.6.0 to 1.6.4 kept Git-mode snapshots in the repository itself (refs under `refs/omp-undo-redo/`, files under `.git/omp-undo-redo/`), and from 1.6.5 every session start moved them into the snapshot store. That migration is removed. A repository that no 1.6.5 to 1.8.x session has opened keeps both, and nothing expires them: their undo history is not loaded (it is far past the default 2-day retention anyway), and `git push --mirror`, `git clone --mirror` and `git bundle create --all` still export the refs, untracked files such as `.env.local` included. Before upgrading, start one session in each such repository with 1.8.1. Or close every OMP or Pi process using the repository and delete them from its top folder:
+
+  ```bash
+  git for-each-ref --format='delete %(refname)' refs/omp-undo-redo/ | git update-ref --stdin
+  rm -rf "$(git rev-parse --git-common-dir)/omp-undo-redo"
+  ```
+
+  ```powershell
+  git for-each-ref --format='%(refname)' refs/omp-undo-redo/ | ForEach-Object { git update-ref -d $_ }
+  Remove-Item -Recurse -Force (Join-Path (git rev-parse --git-common-dir) omp-undo-redo) -ErrorAction SilentlyContinue
+  ```
+
+  With the refs gone nothing exports the snapshots, but their content stays in `.git/objects` until `git gc` prunes it. `git gc --prune=now` removes it at once; run it only while no other Git command is using the repository.
+
+- **Breaking: history files from 1.6.4 and earlier are no longer read.** Since 1.6.5 a history file was rewritten in the current format (schema 3) the first time it loaded; reading the older formats (schema 1 and 2) is removed. A session not resumed since then warns that its file history could not be loaded: `/undo` still moves the conversation but cannot restore its earlier file changes, and its next turn replaces the file. A session OMP continued from it under a new id starts without that history and without the warning. Such a history is far past the default 2-day retention: the retention sweep still expires these files in the snapshot store, but never those left in `.git/omp-undo-redo/` (see above).
 
 ## [1.8.1] - 2026-11-21
 

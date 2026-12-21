@@ -562,13 +562,12 @@ describe("expireGitSessionHistories", () => {
     await writeFile(
       historyFile,
       JSON.stringify({
-        schemaVersion: 2,
+        schemaVersion: 3,
         sessionHash: hash,
         repository,
         checkpoints: [
           {
             kind: "git",
-            repository,
             beforeHash,
             afterHash,
             beforeRef: `${refPrefix}chk1/before`,
@@ -614,8 +613,7 @@ describe("expireGitSessionHistories", () => {
       },
     ]);
 
-    // ...but the stored document keeps the original coordinates (minus the
-    // per-row repository, which load always supplies) so the loss
+    // ...but the stored document keeps the original coordinates, so the loss
     // never becomes durable through load itself.
     const raw = JSON.parse(await readFile(historyFile, "utf8"));
     expect(raw.schemaVersion).toBe(3);
@@ -1103,52 +1101,6 @@ describe("SessionHistoryStore size bound and checkpoint shape", () => {
       if (currentIndex >= 0) expect(kept[keptIndex]).toEqual(checkpoints[currentIndex]);
     },
   );
-
-  it("does not adopt a legacy checkpoint recorded for another repository", async () => {
-    const sessionId = "legacy-foreign-session";
-    const { repository, hash } = await setup("git-legacy-foreign-", sessionId);
-    const refPrefix = `refs/omp-undo-redo/history/${hash}/`;
-    const beforeHash = "a".repeat(40);
-    const afterHash = "b".repeat(40);
-    const git: GitRunner = async (args) => ({
-      stdout:
-        args[0] === "for-each-ref"
-          ? `${refPrefix}c/before\0${beforeHash}\n${refPrefix}c/after\0${afterHash}\n`
-          : "",
-      stderr: "",
-      code: 0,
-    });
-    await mkdir(join(repository.storeDir, "omp-undo-redo", "history"), { recursive: true });
-    await writeFile(
-      historyPath(repository, sessionId),
-      JSON.stringify({
-        schemaVersion: 2,
-        sessionHash: hash,
-        repository,
-        checkpoints: [
-          {
-            kind: "git",
-            repository: { ...repository, worktree: join(repository.worktree, "other") },
-            beforeHash,
-            afterHash,
-            beforeRef: `${refPrefix}c/before`,
-            afterRef: `${refPrefix}c/after`,
-            parentLeafId: null,
-            leafId: "r",
-          },
-        ],
-        currentIndex: 0,
-      }),
-    );
-    const store = new SessionHistoryStore(sessionId, repository, git);
-    for (let pass = 0; pass < 2; pass++) {
-      const loaded = await store.load(reader(["r"]));
-      expect(loaded).toMatchObject({
-        status: "loaded",
-        state: { checkpoints: [{ kind: "session" }] },
-      });
-    }
-  });
 
   it("keeps the stored file when a load fails transiently instead of overwriting it", async () => {
     const sessionId = "transient-load-session";

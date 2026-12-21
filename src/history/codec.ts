@@ -11,11 +11,6 @@ import { historyRefPrefix } from "../store/refs.js";
 
 export const HISTORY_SCHEMA_CURRENT = 3;
 
-const ACCEPTED_SCHEMAS = new Set([1, 2, 3]);
-
-/** Schemas before this stored a full `repository` in every git checkpoint. */
-const FIRST_SCHEMA_WITHOUT_CHECKPOINT_REPOSITORY = 3;
-
 /** `load()` rejects larger files, so `save()` must never write one. */
 export const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
 
@@ -40,9 +35,6 @@ export type StoredCheckpoint = StoredSessionCheckpoint | StoredGitCheckpoint;
 export function isUnavailableReason(reason: string): reason is FileCheckpointUnavailableReason {
   return (UNAVAILABLE_REASONS as readonly string[]).includes(reason);
 }
-
-/** A git row as read from disk: schema 1 and 2 rows still carry their own repository. */
-export type ReadGitCheckpoint = StoredGitCheckpoint & { repository?: GitRepository };
 
 export type StoredHistory = {
   schemaVersion: number;
@@ -140,16 +132,11 @@ function isSessionCheckpoint(value: unknown): value is StoredSessionCheckpoint {
   );
 }
 
-function isGitCheckpoint(
-  value: unknown,
-  refPrefix: string,
-  legacy: boolean,
-): value is ReadGitCheckpoint {
+function isGitCheckpoint(value: unknown, refPrefix: string): value is StoredGitCheckpoint {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
   return (
     candidate.kind === "git" &&
-    (!legacy || isRepository(candidate.repository)) &&
     typeof candidate.beforeHash === "string" &&
     GIT_OBJECT_ID.test(candidate.beforeHash) &&
     typeof candidate.afterHash === "string" &&
@@ -182,8 +169,7 @@ export function parseHistory(
   const sessionHash = checkpointNamespace(sessionId);
   const refPrefix = historyRefPrefix(sessionHash);
   if (
-    typeof candidate.schemaVersion !== "number" ||
-    !ACCEPTED_SCHEMAS.has(candidate.schemaVersion) ||
+    candidate.schemaVersion !== HISTORY_SCHEMA_CURRENT ||
     candidate.sessionHash !== sessionHash ||
     !isRepository(candidate.repository) ||
     !sameRepository(candidate.repository, repository) ||
@@ -191,31 +177,22 @@ export function parseHistory(
     !Number.isInteger(candidate.currentIndex)
   )
     return null;
-  const legacy = candidate.schemaVersion < FIRST_SCHEMA_WITHOUT_CHECKPOINT_REPOSITORY;
   if (
     !candidate.checkpoints.every(
-      (checkpoint) =>
-        isSessionCheckpoint(checkpoint) || isGitCheckpoint(checkpoint, refPrefix, legacy),
+      (checkpoint) => isSessionCheckpoint(checkpoint) || isGitCheckpoint(checkpoint, refPrefix),
     )
   )
     return null;
-  // Legacy rows carried their own repository; one that is not the live
-  // repository can never be restored from this store.
-  const checkpoints = (
-    candidate.checkpoints as (StoredSessionCheckpoint | ReadGitCheckpoint)[]
-  ).map((checkpoint): StoredCheckpoint => {
-    if (checkpoint.kind === "session") return checkpoint;
-    const stored = storedGitCheckpoint(checkpoint);
-    return legacy && !(checkpoint.repository && sameRepository(checkpoint.repository, repository))
-      ? unavailableCheckpoint(stored)
-      : stored;
-  });
+  const checkpoints = (candidate.checkpoints as StoredCheckpoint[]).map(
+    (checkpoint): StoredCheckpoint =>
+      checkpoint.kind === "session" ? checkpoint : storedGitCheckpoint(checkpoint),
+  );
   const currentIndex = candidate.currentIndex as number;
   if (currentIndex < -1 || currentIndex >= checkpoints.length) return null;
   const lastAccessedAt =
     typeof candidate.lastAccessedAt === "string" ? candidate.lastAccessedAt : undefined;
   return {
-    schemaVersion: candidate.schemaVersion,
+    schemaVersion: HISTORY_SCHEMA_CURRENT,
     sessionHash,
     repository,
     checkpoints,

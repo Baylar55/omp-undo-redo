@@ -12,14 +12,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 
 // Listed here, not read from package.json "files", so dropping one from "files" fails.
 // A new shipped top-level file goes in ROOT_FILES, a new shipped directory in TREE_DIRS.
-const ROOT_FILES = [
-  "package.json",
-  "index.js",
-  "README.md",
-  "LICENSE",
-  "CHANGELOG.md",
-  "SECURITY.md",
-];
+const ROOT_FILES = ["package.json", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md"];
 const TREE_DIRS = ["dist", "docs"];
 // Names npm always strips (checked against `npm pack --dry-run`, npm 11); not expected.
 const NPM_STRIPPED =
@@ -151,7 +144,7 @@ try {
     if (!packed.has(value.replace(/^\.\//, "")))
       throw new Error(`package.json ${field} (${value}) is not packed.`);
   }
-  const entryPaths = new Set(["./index.js", ...entryFields.map(([, value]) => value)]);
+  const entryPaths = new Set(entryFields.map(([, value]) => value));
   for (const entry of entryPaths) {
     const mod = await import(pathToFileURL(join(pkgDir, entry)).href);
     smokeEntry(`Packed entry ${entry}`, mod.default);

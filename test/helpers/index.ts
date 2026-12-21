@@ -1,4 +1,3 @@
-import "../../src/infra/compat.js";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";

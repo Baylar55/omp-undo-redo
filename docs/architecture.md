@@ -48,13 +48,12 @@ host package types.
 
 ```
 src/
-├── index.ts                     package entry: default + type + deprecated re-exports
+├── index.ts                     package entry: default + type
 ├── extension.ts                 ompUndoRedo(): builds services, registry, registers events/commands
 ├── types.ts                     shared domain types
 ├── host-contract.ts             host assumptions: deadlines, AnyContext, landing rule, session_exit
 │
 ├── infra/
-│   ├── compat.ts                Promise.withResolvers polyfill (Node 20)
 │   ├── async.ts                 timedOutAfter, track
 │   ├── fs.ts                    writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
 │   ├── paths.ts                 canonicalCwd, store/runtime root resolution, checkpointNamespace
@@ -75,8 +74,7 @@ src/
 │   └── maintenance/
 │       ├── gc.ts                runPrivateGc, runCaptureGc, storeNeedsGc, GcQueue
 │       ├── eviction.ts          evictStalePrivateRepos, storeSource
-│       ├── temp-sweep.ts        sweepOrphanTempIndexes
-│       └── legacy.ts            legacy snapshot migration (refs an earlier version left in .git)
+│       └── temp-sweep.ts        sweepOrphanTempIndexes
 │
 ├── snapshot/
 │   ├── markers.ts               commit-message markers, autocrlf helpers, OutsideSnapshot
@@ -304,10 +302,6 @@ reclaimed; `store/pinning.ts`). Neither the repository's normal `git gc` nor
 Content `HEAD` reached at capture time stays shared until a store gc finds `HEAD` no longer
 reaching it, so capture never copies the repository; rewriting that history and pruning it before
 then (`git filter-repo` and BFG do both in one run) loses it.
-
-Snapshots that earlier versions kept in the repository (refs under `refs/omp-undo-redo/`, files
-under `.git/omp-undo-redo/`) are moved into the store and deleted from the repository on the next
-session start (`store/maintenance/legacy.ts`).
 
 ### Retention and liveness
 

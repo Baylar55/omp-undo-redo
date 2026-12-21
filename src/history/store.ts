@@ -216,8 +216,7 @@ export class SessionHistoryStore {
   }
 
   /** Rewrites the stored document with the checkpoints as parsed (not
-   *  runtime-mapped; only legacy rows of another repository are already
-   *  unavailable) and a fresh lastAccessedAt, preserving schema migration.
+   *  runtime-mapped) and a fresh lastAccessedAt.
    *  Skips the write when a tombstone appeared mid-load so a completed
    *  expiration is never resurrected. */
   private async refreshStoredTimestamp(parsed: StoredHistory): Promise<void> {

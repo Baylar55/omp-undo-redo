@@ -1,4 +1,3 @@
-import "./compat.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";

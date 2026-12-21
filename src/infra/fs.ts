@@ -1,4 +1,3 @@
-import "./compat.js";
 import { rename, rm, writeFile, mkdir, open } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
