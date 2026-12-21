@@ -36,6 +36,16 @@ vi.mock("../src/store/host-identity.js", async (importOriginal) => {
 delete process.env.OMP_UNDO_REDO_BLOB_DIR;
 delete process.env.OMP_UNDO_REDO_RETENTION_DAYS;
 delete process.env.OMP_UNDO_REDO_DEBUG;
+// Git exports GIT_DIR, GIT_INDEX_FILE and the like to hooks (`npm run verify`
+// from pre-push); inherited, they would aim the helpers' plain git commands at
+// the user's own repository. Dropped here: every GIT_*, broader than src's
+// STRIPPED_ENV, except GIT_CONFIG_*, which only choose or pass config git reads
+// (a setup may use them to keep tests off a hostile ~/.gitconfig). Names match
+// case-insensitively on Windows, as in src. Must precede GIT_DEFAULT_REF_FORMAT.
+for (const name of Object.keys(process.env)) {
+  const key = process.platform === "win32" ? name.toUpperCase() : name;
+  if (key.startsWith("GIT_") && !key.startsWith("GIT_CONFIG_")) delete process.env[name];
+}
 const storeRoot = join(tmpdir(), `omp-undo-redo-test-store-${process.pid}`);
 const runtimeRoot = join(tmpdir(), `omp-undo-redo-test-runtime-${process.pid}`);
 const stateRoot = join(tmpdir(), `omp-undo-redo-test-state-${process.pid}`);
