@@ -82,10 +82,5 @@
     "prettier": "^3.0.0",
     "typescript": "^5.0.0",
     "vitest": "^4.1.12"
-  },
-  "overrides": {
-    "@oh-my-pi/pi-coding-agent": {
-      "puppeteer-core": "^25.13.0"
-    }
   }
 }
