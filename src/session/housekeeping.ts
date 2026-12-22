@@ -8,6 +8,7 @@ import { canonicalCwd, checkpointNamespace, storeRootDirectory } from "../infra/
 import { evictStalePrivateRepos, storeSource } from "../store/maintenance/eviction.js";
 import { removeStalePackedRefsLock, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
 import { sweepOrphanTempIndexes } from "../store/maintenance/temp-sweep.js";
+import { markGcPending } from "../store/refs.js";
 import type { GitRepository, GitRunner } from "../types.js";
 import type { ExtensionServices } from "./services.js";
 
@@ -108,7 +109,12 @@ export function expireRepository(
     if (refsRemoved === 0 && !(await storeNeedsGc(repository.storeDir))) return;
     // Detached from the expiration promise and from shutdown's wait: neither
     // may wait out a gc.
-    void track(() => services.gcQueue.schedule(repository), services.housekeepingOperations);
+    void track(async () => {
+      const ran = await services.gcQueue.schedule(repository);
+      // The gc that holds the store may have claimed the deletion's mark yet
+      // listed the refs before it: mark again, or nothing gcs them later.
+      if (!ran && refsRemoved > 0) await markGcPending(repository.storeDir);
+    }, services.housekeepingOperations);
   })().catch(() => undefined);
   services.expirationPromises.set(key, expiration);
   return expiration;

@@ -44,6 +44,7 @@ import {
   releaseRefs,
 } from "../../src/store/refs.js";
 import { removeStalePackedRefsLock } from "../../src/store/maintenance/gc.js";
+import { withStoreLock } from "../../src/store/maintenance/lock.js";
 import { sweepOrphanTempIndexes } from "../../src/store/maintenance/temp-sweep.js";
 import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
 
@@ -78,14 +79,17 @@ async function withHermeticStore(run: (reposDir: string) => Promise<void>): Prom
 
 /** Backdates a whole repo past the 24h eviction idle cutoff: lastActivityMs
  *  also reads the owner leases and heartbeats under `omp-undo-redo/`. A sweep
- *  still running may rename the repo away meanwhile, which is not an error. */
-async function backdateRepo(gitDir: string): Promise<void> {
+ *  still running may rename the repo away meanwhile, which is not an error.
+ *  Not `readdir`'s `recursive`: a store lock released during the listing fails
+ *  all of it, and nothing would be backdated. */
+async function backdateRepo(directory: string): Promise<void> {
   const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
-  const children = await readdir(gitDir, { recursive: true }).catch(() => [] as string[]);
-  for (const child of children) {
-    await utimes(join(gitDir, child), stale, stale).catch(() => undefined);
+  for (const child of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
+    const path = join(directory, child.name);
+    if (child.isDirectory()) await backdateRepo(path);
+    else await utimes(path, stale, stale).catch(() => undefined);
   }
-  await utimes(gitDir, stale, stale).catch(() => undefined);
+  await utimes(directory, stale, stale).catch(() => undefined);
 }
 
 /** Polls until predicate holds or the window lapses (housekeeping runs
@@ -796,6 +800,28 @@ describe("private-repo housekeeping", () => {
     } finally {
       await rmRetry(cwd);
     }
+  });
+
+  it("evicts an idle store once maintenance released its lock, not while it is held", async () => {
+    await withHermeticStore(async (reposDir) => {
+      const gitDir = join(reposDir, `${"e".repeat(64)}.git`);
+      await mkdir(join(gitDir, "objects", "info"), { recursive: true });
+      await createGitRunner(reposDir)([
+        "config",
+        "--file",
+        join(gitDir, "config"),
+        "core.worktree",
+        join(dirname(reposDir), "vanished"),
+      ]);
+      const factory = (cwd: string, env?: Record<string, string>) => createGitRunner(cwd, { env });
+      await backdateRepo(gitDir);
+      await withStoreLock(gitDir, () => evictStalePrivateRepos(factory, () => false));
+      expect(await readdir(reposDir)).toEqual([basename(gitDir)]);
+
+      // Not backdated again: a finished maintenance is no store activity.
+      await evictStalePrivateRepos(factory, () => false);
+      expect(await readdir(reposDir)).toEqual([expect.stringMatching(/\.git\.evicted-\d+$/)]);
+    });
   });
 
   it("does not treat a statable workspace path as vanished", async () => {

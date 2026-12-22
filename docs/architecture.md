@@ -72,6 +72,7 @@ src/
 │   ├── owners.ts                CheckpointOwnerRegistry: leases, liveness, stale-owner cleanup
 │   ├── backend.ts               resolveBackend: git / private / session-only
 │   └── maintenance/
+│       ├── lock.ts              withStoreLock: one maintenance job per store across processes
 │       ├── gc.ts                runPrivateGc, runCaptureGc, storeNeedsGc, GcQueue
 │       ├── eviction.ts          evictStalePrivateRepos, storeSource
 │       └── temp-sweep.ts        sweepOrphanTempIndexes
@@ -385,13 +386,39 @@ Every full gc (the sweep's, and a Git-mode store's) is preceded by a standalone
 finishes (killed at its 15-minute ceiling, or on Windows with the terminal) still has its expired
 snapshots and the stale `tmp_*` files of killed repacks deleted.
 
+Every one of these runs through `GcQueue`, which holds the store's lock
+(`<store>/objects/info/omp-undo-redo-maintenance.lock`, `store/maintenance/lock.ts`) from the first
+step to the last, so one process at a time maintains a store and a new maintenance job only has to
+be scheduled there. Eviction holds it while it renames a store. A process that finds the lock held
+skips the store rather than waiting. The lock names its holder's pid and process table (machine,
+boot, PID namespace): a killed holder is replaced at once if it named this process table and its pid
+is free, any other once the lock is 2 hours old by the clock of the store's own filesystem, since
+machines sharing a store may disagree on the time. On a full disk, which maintenance is there to
+free, and in a store abandoned before it had an `objects/info`, the work runs without a lock unless
+another process holds one. Any other failure to write the lock skips the store.
+
+The lock is a directory with one file in it, named by its holder's random id. A process prepares
+such a directory beside it and renames it into place, which fails while the lock has a file in it.
+A dead holder's file is deleted by its own name and the directory only by `rmdir`, so neither a late
+cleanup nor a late release can remove another holder's lock.
+
+Three rules are deliberately not the lock's:
+
+- **Captures** cannot wait out a gc that may take an hour; the prune window and the pins pack cover
+  them.
+- **Store setup** has its own rule (`setupState`): a store without its setup marker counts as
+  abandoned after 10 quiet seconds. Launches racing on a new store already serialize on git's
+  `config.lock` and write the same values.
+- **Eviction's 24 idle hours** ask whether the workspace is gone for good, not who is running.
+
 `git prune` never deletes packed objects, so every deletion of a store's refs (expiry, redo
 invalidation, a discarded capture, stale-owner cleanup) first writes
 `<store>/omp-undo-redo/gc-pending`. A gc claims it as `gc-pending.running` (unless a claim already
 exists, in which case the mark stays) and deletes the claim only once it finishes. The boot sweep
 (even with `OMP_UNDO_REDO_RETENTION_DAYS=0`) gcs every store holding either file, a cruft pack, or
 objects without a single ref: a gc the exiting process cut short or never started is retried by
-the next launch.
+the next launch. An expiry whose gc is skipped because the store is locked writes the mark again,
+since the running gc may have claimed the first one before the refs were deleted.
 
 ### Eviction
 

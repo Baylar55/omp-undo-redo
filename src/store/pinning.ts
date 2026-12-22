@@ -110,11 +110,12 @@ const PINS_KEEP = "omp-undo-redo pins\n";
  *  copy the whole checkout. An unborn HEAD reaches nothing, so everything is
  *  pinned. Any failure keeps the previous pins pack, so the gc then loses
  *  at most the copies made since. Private-Git stores borrow nothing.
- *  ponytail: no lock spans pinning and gc, so two processes maintaining one
- *  store at once can unkeep each other's pins pack, and a capture running
- *  meanwhile can lose its copy to this gc until the next maintenance
- *  re-pins it; only an aggressive user prune inside that gap loses data.
- *  Upgrade path: one store-wide lock file held across pin, prune and gc. */
+ *  The caller holds the store lock (`GcQueue`) across pin, prune and gc, or
+ *  two processes could unkeep each other's pins pack.
+ *  shortcut: captures do not wait for that lock (a gc can run for an hour), so
+ *  one running meanwhile can lose its copy to this gc until the next
+ *  maintenance re-pins it; only an aggressive user prune inside that gap loses
+ *  data. Pin once more after the gc if that is ever seen. */
 export async function pinStoreObjects(
   git: GitRunner,
   repository: GitRepository,

@@ -6,6 +6,7 @@ import { borrowsObjects, storeEnv } from "../git-store.js";
 import { gcPendingPath } from "../refs.js";
 import { storeHasRefs } from "../setup.js";
 import { pinStoreObjects } from "../pinning.js";
+import { withStoreLock } from "./lock.js";
 
 /** Repacking a large snapshot repo legitimately outruns the runner's
  *  default per-child deadline, so gc gets its own ceiling: long enough that
@@ -27,7 +28,10 @@ const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
  *  and while it stands every ref deletion and every gc fails, so refs and
  *  objects grow without limit. A live holder keeps it for seconds; one older
  *  than twice the gc ceiling is debris, deleted like setup's stale
- *  `config.lock`. */
+ *  `config.lock`.
+ *  shortcut: aged by this machine's clock, so on a shared store whose file
+ *  server is over 30 minutes off it, a live lock could go; ask the store's
+ *  clock, as `withStoreLock` does, if such a setup is ever seen. */
 export async function removeStalePackedRefsLock(storeDir: string): Promise<void> {
   const lock = join(storeDir, "packed-refs.lock");
   const info = await stat(lock).catch(() => null);
@@ -48,10 +52,10 @@ async function runPrivateGc(
   // Claimed before gc reads the refs: a deletion during this gc marks the
   // store anew, and only a gc that finished drops the claim, so one cut
   // short by a failure, its ceiling or the process exit leaves it for the
-  // next boot's sweep (`storeNeedsGc`). An existing claim (a killed gc, or
-  // another process's gc still running) is never overwritten: that gc may
-  // drop it after missing this mark's deletion, so the mark stays and costs
-  // at most one extra gc.
+  // next boot's sweep (`storeNeedsGc`). An existing claim (a killed gc, or one
+  // still run by an earlier version, which takes no store lock) is never
+  // overwritten: that gc may drop it after missing this mark's deletion, so
+  // the mark stays and costs at most one extra gc.
   const mark = gcPendingPath(repository.storeDir);
   const claim = `${mark}.running`;
   try {
@@ -194,9 +198,12 @@ const PRIVATE_GC_AFTER_CAPTURES = 20;
  *  otherwise start one full `git gc` per store at once. Not process-wide:
  *  OMP binds a copy per in-process session, but subagent copies never
  *  capture or expire (`servesMainSession`), so only main sessions' copies
- *  (one, or one per ACP session) feed a queue. Never rejects (`runPrivateGc`
- *  and `runCaptureGc` swallow every failure), so one bad store cannot stall
- *  the queue. */
+ *  (one, or one per ACP session) feed a queue. Other copies and processes are
+ *  kept off a store by its lock (`withStoreLock`), so whatever runs through
+ *  here is the only maintenance of that store. A job must swallow its own
+ *  failures, as `runPrivateGc` and `runCaptureGc` do: callers do not await it,
+ *  and an unhandled rejection ends the host. One that rejects anyway does not
+ *  stall the queue. */
 export class GcQueue {
   private tail: Promise<void> = Promise.resolve();
   private readonly capturesSinceGc = new Map<string, number>();
@@ -204,16 +211,24 @@ export class GcQueue {
   constructor(private readonly gitRunnerFactory: CwdGitRunnerFactory) {}
 
   /** Queues `run` (default: the full `runPrivateGc`) over `repository`
-   *  behind every gc already scheduled; resolves once this one has run. */
+   *  behind every gc already scheduled. Resolves true once this one has run,
+   *  false when it was skipped: another process maintains the store, or its
+   *  lock failed. */
   schedule(
     repository: GitRepository,
     run: (
       repository: GitRepository,
       gitRunnerFactory: CwdGitRunnerFactory,
     ) => Promise<void> = runPrivateGc,
-  ): Promise<void> {
-    this.tail = this.tail.then(() => run(repository, this.gitRunnerFactory));
-    return this.tail;
+  ): Promise<boolean> {
+    const ran = this.tail.then(() =>
+      withStoreLock(repository.storeDir, () => run(repository, this.gitRunnerFactory)),
+    );
+    this.tail = ran.then(
+      () => undefined,
+      () => undefined,
+    );
+    return ran;
   }
 
   /** Counts a capture into the store keyed `key`. True when the caller must

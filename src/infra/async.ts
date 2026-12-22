@@ -14,7 +14,7 @@ export async function timedOutAfter(promise: Promise<unknown>, ms: number): Prom
 }
 
 export function track(
-  operation: () => Promise<void>,
+  operation: () => Promise<unknown>,
   operations: Set<Promise<void>>,
 ): Promise<void> {
   const { promise: tracked, resolve, reject } = Promise.withResolvers<void>();

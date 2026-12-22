@@ -14,6 +14,7 @@ import {
 } from "../setup.js";
 import { GIT_STORE_SOURCE_KEY } from "../git-store.js";
 import { localStoreHost } from "../host-identity.js";
+import { withStoreLock } from "./lock.js";
 
 /** How long a snapshot repo must sit untouched before its workspace's
  *  disappearance counts as abandonment rather than a transient mount or
@@ -28,8 +29,9 @@ const EVICTION_TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
  *  session heartbeats under `omp-undo-redo/`. Git writes land in descendants
  *  (logs, packs, COMMIT_EDITMSG), not necessarily the root, so the root mtime
  *  alone under-reports recent activity; a live owner that takes no turns only
- *  beats its lease (hourly) and heartbeat, two levels down. Returns null when
- *  freshness cannot be determined; callers must then not evict. */
+ *  beats its lease (hourly) and heartbeat, two levels down. A running `git gc`
+ *  shows here as its `gc.pid`, which ages out if that gc was killed. Returns
+ *  null when freshness cannot be determined; callers must then not evict. */
 async function lastActivityMs(dir: string): Promise<number | null> {
   let newest: number | null = null;
   const consider = (ms: number): void => {
@@ -184,20 +186,6 @@ export async function evictStalePrivateRepos(
     }
     if (!entry.endsWith(".git")) continue;
     try {
-      // A running `git gc` (ours or external) is actively rewriting this
-      // repo; touching it now would race the child. gc removes the pid
-      // file when it exits, so a lingering one means the child was killed
-      // hard — but only a RECENT pidfile is trusted as "live": one older
-      // than the idle cutoff is crash debris and must not block eviction
-      // forever. A real gc on these repos finishes well inside that
-      // window; a genuinely long child just fails the rename below and is
-      // retried by a later sweep.
-      try {
-        const gcPidStat = await stat(join(path, "gc.pid"));
-        if (now - gcPidStat.mtimeMs < EVICTION_IDLE_CUTOFF_MS) continue;
-      } catch {
-        // No pidfile.
-      }
       // Another machine's store: whether its source exists, and whether it
       // is a refused workspace, only that machine can tell. An unreadable
       // config hides the stamp, so the store is kept.
@@ -255,9 +243,11 @@ export async function evictStalePrivateRepos(
         // kept until its repository relaunches; its source is unknowable.
         continue;
       }
-      if (await fresh()) continue;
-      // A failed rename strands the repo until a later sweep (the catch below).
-      await renameWithRetry(path, `${path}.evicted-${now}`);
+      // Skipped while another process maintains the store. A failed rename
+      // strands the repo until a later sweep (the catch below).
+      await withStoreLock(path, async () => {
+        if (!(await fresh())) await renameWithRetry(path, `${path}.evicted-${now}`);
+      });
     } catch {
       // Unreadable repo: leave it for a later sweep.
     }
