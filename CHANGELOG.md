@@ -24,11 +24,29 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 - **`/undo` and `/redo` could freeze for up to 25 s after a turn.** A turn still held open for a continuation (every turn on Pi before 0.80.4) was recorded inside the command, which waited for its whole after-snapshot. In a large repository the command hung with no feedback instead of the documented 3 s. It now waits at most the capture deadline (3 s) for that turn and otherwise says the last turn is still being finalized; the snapshot finishes in the background.
 
+- **`/undo` and `/redo` could report success while a file they should have deleted was still there.** When Git cannot delete a file, on Windows usually because another program has it open, `git apply` only warns and still reports success, and so did the command. Every deletion is now checked on disk. If a file is still there, the other files are put back and the command reports that it failed, so you can close the program and try again.
+
+- **Linux/macOS: `/undo` could delete an ignored file if Git was killed at the wrong moment.** Restore asks Git which files are ignored, so that a file such as `.env` that the turn stopped ignoring, or force-added and committed, stays on disk. If that Git process was killed (for example by the out-of-memory killer), its exit code read as "nothing is ignored". A killed Git process now counts as a failure, and the command stops before it changes any file.
+
+- **Undoing a turn that replaced a folder with a symlink was refused.** The command said the files sit under a symlink, although the same undo removes that symlink before it writes the folder back. The same happened when redoing a turn that replaced a symlink with a folder. Both now work. Files under a link that the restore does not remove are still refused.
+
+- **A Git error during `/undo` or `/redo` could be blamed on your own changes.** When a restore does not apply, Git is asked whether the worktree changed. If that check itself failed (a missing object, an unreadable file), the command said "Worktree changed" even on a clean worktree. It now reports that the restore failed and how to log the cause.
+
 - **Linux/macOS: a timed-out git left its child processes running.** A git command past its deadline was stopped with a signal to git alone. A store gc past its 15-minute ceiling died, but its repack kept writing the store after gc had released its lock, so the next gc could repack the same store at the same time. On Linux and macOS each git command now runs in its own process group and a timeout stops the whole group, as Windows already did. A side effect there: a gc running when the terminal closes is no longer killed with it; it dies on its next write to the closed output pipe instead.
 
 - **Two OMP processes could clean up the same snapshot store at the same time.** Git's own lock covers only `git gc`, not the two steps before it: copying the snapshot content your repository no longer reaches into a protected pack, and pruning. Processes started together each repeated both steps on every store that needed a gc, and could remove the protection from each other's pack; an aggressive prune of your repository before the next cleanup (`git reflog expire --expire=now --all && git gc --prune=now`) could then break a checkpoint. One lock per store now covers all three steps, and a process that finds a store locked skips it. The lock of a killed process is normally taken over at once on the same machine, and in any other case after 2 hours.
 
 - **A long-running OMP process stopped expiring snapshots after its first minutes.** Retention ran once per process: each store's expiry was cached for the process lifetime and the all-stores sweep started only at the first session. An always-on OMP (or a remote host serving sessions) kept plaintext snapshots of files like `.env` past the promised retention. The sweep now repeats every 12 hours, or every quarter of the retention when that is shorter than two days (never more often than every 10 minutes).
+
+- **A clock that had run ahead kept snapshots past the promised retention.** A history file or session marker dated in the future never looked old, so the session's snapshots stayed until real time caught up with that date. Such a file now ages from the first sweep after the clock is corrected. Snapshots that have no history file, left by a crash, still wait for their own date to pass.
+
+- **Windows: a briefly locked file could leave a crashed turn's snapshots in the store.** Each process records which unfinished snapshots are its own, so that a later start can delete them after a crash. If an antivirus scan held that record open while it was written, the turn's snapshots went unrecorded, and after a crash nothing deleted them. The write is now retried for up to about a second.
+
+- **An older version could overwrite history written by a newer one.** From this release on, a history file in a newer format than the running version knows is left untouched, so a rollback after a future format change does not destroy it. That session warns that its file history could not be loaded, and turns taken there are not saved.
+
+- **A tampered history file could change other sessions' snapshots.** When OMP continues a session under a new id, the ref names in its history file are passed to `git update-ref`, and a name containing a line break could add commands, such as deleting other sessions' snapshot refs. This needed write access to your snapshot store. A history file with such a name is now refused.
+
+- **Custom `gitRunnerFactory`: a failed restore was not rolled back when the runner had no `cwd`.** Files stayed half-restored. The rollback now uses the worktree path Git reports. The built-in runner always sets `cwd` and was not affected.
 
 ### Removed
 
