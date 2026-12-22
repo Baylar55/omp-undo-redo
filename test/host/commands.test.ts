@@ -13,8 +13,6 @@ import type {
 } from "../../src/types.js";
 import { reconstructSessionHistory } from "../../src/history/reconstruct.js";
 import { recoverInterruptedRestore } from "../../src/session/recovery.js";
-import { recoveryPartialNotice } from "../../src/session/notices.js";
-import { manualRestoreMessage } from "../../src/host/messages.js";
 
 function mockGit(): GitRunner {
   return async () => ({ stdout: "", stderr: "", code: 0 });
@@ -724,16 +722,4 @@ describe("runNavigation", () => {
       ]);
     },
   );
-
-  it("gives the same manual steps as the interrupted-restore notice", () => {
-    // Two copies because host/ may not import session/notices.ts.
-    const restore = { storeDir: "/store", sourceHash: "a".repeat(40), targetHash: "b".repeat(40) };
-    const notice = recoveryPartialNotice(
-      "/redo",
-      restore.storeDir,
-      restore.sourceHash,
-      restore.targetHash,
-    );
-    expect(notice.endsWith(manualRestoreMessage("redo", restore))).toBe(true);
-  });
 });

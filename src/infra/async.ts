@@ -1,3 +1,29 @@
+import { setTimeout as sleep } from "node:timers/promises";
+
+/** Up to `retries` more tries after a failure, each `delayMs(n)` after the
+ *  previous one, `n` counting from 0. */
+export interface RetrySchedule {
+  retries: number;
+  delayMs: (n: number) => number;
+}
+
+/** Runs `operation` until it resolves. Rethrows its last error once `schedule`
+ *  is used up, and any error `retryable` refuses at once. */
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  schedule: RetrySchedule,
+  retryable: (error: NodeJS.ErrnoException) => boolean = () => true,
+): Promise<T> {
+  for (let failures = 0; ; failures += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (failures >= schedule.retries || !retryable(error as NodeJS.ErrnoException)) throw error;
+      await sleep(schedule.delayMs(failures));
+    }
+  }
+}
+
 /** True when `ms` elapsed before `promise` settled. The promise keeps running;
  *  callers use this only to stop waiting, never to abandon the work. */
 export async function timedOutAfter(promise: Promise<unknown>, ms: number): Promise<boolean> {

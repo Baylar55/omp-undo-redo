@@ -82,9 +82,8 @@ export async function settleInterruptedRestore(
     return status === "failed" ? null : status === "applied";
   }).catch(() => ({ outcome: "unknown" as const }));
   if (recovery.outcome === "unknown") return state;
-  const command = `/${intent.direction}`;
   if (recovery.outcome === "completed") {
-    ctx.ui?.notify?.(recoveryCompletedNotice(command), "info");
+    ctx.ui?.notify?.(recoveryCompletedNotice(intent.direction), "info");
     // Unsaved, the intent stays and the next load moves the cursor again.
     const saved = await store.save(recovery.state).then(
       () => true,
@@ -94,10 +93,7 @@ export async function settleInterruptedRestore(
     return recovery.state;
   }
   if (recovery.outcome === "partial") {
-    ctx.ui?.notify?.(
-      recoveryPartialNotice(command, recovery.storeDir, recovery.sourceHash, recovery.targetHash),
-      "warning",
-    );
+    ctx.ui?.notify?.(recoveryPartialNotice(intent.direction, recovery), "warning");
   }
   await store.clearRestoreIntent().catch(() => undefined);
   return state;

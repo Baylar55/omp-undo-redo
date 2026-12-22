@@ -76,7 +76,7 @@ export default [
       "@typescript-eslint/switch-exhaustiveness-check": "error",
     },
   },
-  layer(["src/types.ts", "src/host-contract.ts"], ALL),
+  layer(["src/types.ts", "src/shared-texts.ts", "src/host-contract.ts"], ALL),
   layer(["src/infra/**/*.ts"], above()),
   layer(["src/store/**/*.ts"], above("**/infra/**")),
   layer(["src/snapshot/**/*.ts"], above("**/infra/**", "**/store/**")),

@@ -23,7 +23,8 @@ type-only rule for `host/`).
                   │
    L1  infra/     (git process, paths, fs, async, logging, parsers)
 
-   L0  src/types.ts, src/host-contract.ts   (types and constants only; importable by every layer)
+   L0  src/types.ts, src/shared-texts.ts, src/host-contract.ts
+       (types, constants and texts only; importable by every layer)
 ```
 
 ## Allowed imports
@@ -34,6 +35,7 @@ host package types.
 | Importing folder / file                | May import from                                                            |
 | -------------------------------------- | -------------------------------------------------------------------------- |
 | `src/types.ts`, `src/host-contract.ts` | `@oh-my-pi/pi-coding-agent` (type-only), each other                        |
+| `src/shared-texts.ts`                  | `src/types.ts`                                                             |
 | `src/infra/`                           | L0                                                                         |
 | `src/store/` (incl. `maintenance/`)    | `infra/`, L0                                                               |
 | `src/snapshot/`                        | `store/`, `infra/`, L0                                                     |
@@ -51,10 +53,11 @@ src/
 ├── index.ts                     package entry: default + type
 ├── extension.ts                 ompUndoRedo(): builds services, registry, registers events/commands
 ├── types.ts                     shared domain types
+├── shared-texts.ts              texts host/ and session/ share: UNAVAILABLE_TEXTS, manualRestoreMessage
 ├── host-contract.ts             host assumptions: deadlines, AnyContext, landing rule, session_exit
 │
 ├── infra/
-│   ├── async.ts                 timedOutAfter, track
+│   ├── async.ts                 withRetry, timedOutAfter, track
 │   ├── fs.ts                    writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
 │   ├── paths.ts                 canonicalCwd, store/runtime root resolution, checkpointNamespace
 │   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG)

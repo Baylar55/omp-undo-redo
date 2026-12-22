@@ -8,6 +8,7 @@ import { track } from "../infra/async.js";
 import { debugLog } from "../infra/debug-log.js";
 import { checkpointNamespace } from "../infra/paths.js";
 import type { RuntimeActionStateStore } from "../runtime/action-state.js";
+import { UNAVAILABLE_TEXTS } from "../shared-texts.js";
 import { resolveBackend } from "../store/backend.js";
 import type { FileBackend } from "../store/backend.js";
 import type {
@@ -22,11 +23,7 @@ import {
 } from "./housekeeping.js";
 import { SessionNavigation } from "./navigation.js";
 import type { RestoreIntentPort } from "./navigation.js";
-import {
-  HISTORY_EXPIRED_NOTICE,
-  HISTORY_UNLOADABLE_NOTICE,
-  NOTIFICATION_MESSAGES,
-} from "./notices.js";
+import { HISTORY_EXPIRED_NOTICE, HISTORY_UNLOADABLE_NOTICE } from "./notices.js";
 import { settleInterruptedRestore } from "./recovery.js";
 import type { ExtensionServices, SessionState } from "./services.js";
 
@@ -175,7 +172,7 @@ export function notifySessionOnly(
   const key = `${sessionId}\0${reason}`;
   if (services.notifiedSessionReasons.has(key)) return;
   services.notifiedSessionReasons.add(key);
-  ctx.ui.notify(NOTIFICATION_MESSAGES[reason], "warning");
+  ctx.ui.notify(UNAVAILABLE_TEXTS[reason].notice, "warning");
 }
 
 /** `historyLeafId` bounds the history rebuilt or extended from the branch: a

@@ -1,13 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../types.js";
+import { withRetry } from "../infra/async.js";
 import { canonicalCwd, pathInside } from "../infra/paths.js";
 import {
-  SETUP_RETRIES,
-  SETUP_RETRY_MS,
+  SETUP_RETRY,
   privateRepositoryPath,
   ensureReposDirectory,
   setUpStore,
@@ -110,19 +109,8 @@ export function refusedPrivateWorkspace(canonical: string): boolean {
  *  entry is skipped when it is not inside the worktree; the built-in ignores
  *  are always seeded. Launches started together race to replace the file, and
  *  Windows fails a rename onto (or a read of) a file another launch is
- *  replacing with EPERM. Every launch writes the same entries, so a failed
- *  update is retried with backoff: it re-reads and stops once they are there. */
-async function ensureExclude(gitDir: string, worktree: string, storeRoot: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await updateExclude(gitDir, worktree, storeRoot);
-    } catch (error) {
-      if (attempt === SETUP_RETRIES) throw error;
-      await sleep(SETUP_RETRY_MS * 2 ** attempt * (0.5 + Math.random()));
-    }
-  }
-}
-
+ *  replacing with EPERM. Every launch writes the same entries, so the caller
+ *  retries a failed update: it re-reads and stops once they are there. */
 async function updateExclude(gitDir: string, worktree: string, storeRoot: string): Promise<void> {
   const excludePath = join(gitDir, "info", "exclude");
   let content = "";
@@ -215,7 +203,7 @@ export async function ensurePrivateGitRepository(
       },
     );
     if (!ready) return null;
-    await ensureExclude(gitDir, worktree, storeRoot);
+    await withRetry(() => updateExclude(gitDir, worktree, storeRoot), SETUP_RETRY);
     return { worktree, gitDir, commonDir: gitDir, storeDir: gitDir };
   } catch {
     return null;

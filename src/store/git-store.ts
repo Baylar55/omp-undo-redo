@@ -1,5 +1,4 @@
 import { rename } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type {
   CwdGitRunnerFactory,
@@ -8,7 +7,8 @@ import type {
   GitRunner,
 } from "../types.js";
 import { pathInside, runtimeRootDirectory, storeRootDirectory } from "../infra/paths.js";
-import { RETRY_DELAY_MS } from "../infra/fs.js";
+import { withRetry } from "../infra/async.js";
+import { HELD_OPEN_RETRY, heldOpen } from "../infra/fs.js";
 import { debugLog } from "../infra/debug-log.js";
 import {
   privateRepositoryPath,
@@ -79,27 +79,20 @@ export async function ensureGitSnapshotStore(
           // Each try first re-reads the store, which a concurrent launch may
           // have replaced; tries repeat while Windows refuses the read or the
           // rename (a scanner holding a file of the store).
-          while (attempts < 5) {
-            if (attempts > 0) await sleep(RETRY_DELAY_MS);
-            attempts += 1;
-            const config = await readStoreConfig(storeDir);
-            if (config === null) {
-              outcome = "config-unreadable";
-              continue;
-            }
-            if (config.get("extensions.objectformat") !== storeFormat) {
-              outcome = "replaced";
-              break;
-            }
-            try {
+          outcome = await withRetry(
+            async () => {
+              attempts += 1;
+              const config = await readStoreConfig(storeDir);
+              if (config === null) {
+                throw Object.assign(new Error("store config"), { code: "config-unreadable" });
+              }
+              if (config.get("extensions.objectformat") !== storeFormat) return "replaced";
               await rename(storeDir, `${storeDir}.evicted-${Date.now()}`);
-              outcome = "moved";
-              break;
-            } catch (error) {
-              outcome = (error as NodeJS.ErrnoException).code ?? "rename-failed";
-              if (!["EPERM", "EACCES", "EBUSY"].includes(outcome)) break;
-            }
-          }
+              return "moved";
+            },
+            HELD_OPEN_RETRY,
+            (error) => heldOpen(error) || error.code === "config-unreadable",
+          ).catch((error: NodeJS.ErrnoException) => error.code ?? "rename-failed");
         }
         debugLog({
           event: "store-format-repair",
