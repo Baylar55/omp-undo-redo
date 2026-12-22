@@ -104,6 +104,7 @@ src/
 │   ├── recovery.ts              settle an undo/redo cut short by a crash
 │   ├── services.ts              ExtensionServices: shared deps + process-wide sets/flags
 │   ├── controller.ts            SessionState record + navigation initialization
+│   ├── turn.ts                  Turn: one turn's phase and checkpoint, every phase change
 │   ├── turn-start.ts            before_agent_start + tool_call logic, capture tracking
 │   ├── turn-end.ts              agent_end logic, deferred finalize
 │   ├── housekeeping.ts          boot/shutdown housekeeping, retention sweep orchestration
@@ -130,10 +131,44 @@ src/
 - **`session/`**: one `SessionState` record per session in `ExtensionServices.sessions`. A session
   left by `/new`, `/resume`, fork or handoff has its record deleted once its in-flight work settles
   (`releaseLeftSession`); a later resume rebuilds it. `services.ts` holds data only; logic lives in
-  the other session modules, which take `services` as their first parameter.
+  the other session modules, which take `services` as their first parameter. See
+  [Turn phases](#turn-phases).
 - **`host/`**: the only place that calls `pi.on` and `pi.registerCommand`. Each handler delegates to
   the `SessionRegistry` (`session/registry.ts`); from the rest of `session/`, `host/` imports only
   the `ExtensionServices` and `SessionNavigation` types (`npm run lint` enforces this).
+
+## Turn phases
+
+Each prompt gets one `Turn` (`session/turn.ts`), which holds its before-turn checkpoint and one
+phase:
+
+| Phase        | Meaning                                                                          | Next                                         |
+| ------------ | -------------------------------------------------------------------------------- | -------------------------------------------- |
+| `opening`    | Started; the before-snapshot is not running yet                                  | `capturing`, `ready`, `finalizing`, `closed` |
+| `capturing`  | The before-snapshot is running (past its deadline, the agent runs too)           | `ready`, `finalizing`, `closed`              |
+| `ready`      | Holds its checkpoint until `agent_end`                                           | `finalizing`, `closed`                       |
+| `finalizing` | `agent_end` claimed it; only its finalize takes the checkpoint                   | `closed`                                     |
+| `closed`     | Finalized, or abandoned (a new prompt, a session start or shutdown came instead) |                                              |
+
+The phase is per turn, not per session, because turns overlap: after a slow snapshot one turn can
+still be finalizing, and another capturing, when the next starts. `SessionState` therefore names
+the latest turn (`turn`), the one whose before-snapshot is running (`capture`) and the last
+finalize (`finalize`). A checkpoint belongs to the `Turn` that captured it. A prompt started again
+from the same leaf before any run (OMP repeats `before_agent_start` for one prompt when its base
+system prompt changed meanwhile) is the same `Turn` while its snapshot is still running. Once that
+snapshot finished, the prompt gets a new `Turn` and a new snapshot, over the same index: files the
+user edited in between must not count as the turn's.
+
+OMP stops waiting for `before_agent_start` after 30 s and runs the turn, which can then still be
+`opening` when git hangs. Its first tool call, or its `agent_end`, rules the snapshot out: the turn
+is recorded session-only.
+
+The host's agent loop is separate and one per extension copy: `flags.run` is `idle`, `open`, or
+`held` (between loops of one run, for a continuation).
+
+`Turn`'s methods and `agentEnd` (`session/turn-end.ts`) are never `async`: ending the run, claiming
+the turn and registering its finalize are one step an `await` must not split. `npm run lint`
+enforces this (`eslint.config.mjs`: the `synchronous(...)` entries).
 
 ## Snapshot behavior
 

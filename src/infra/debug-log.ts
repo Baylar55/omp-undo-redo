@@ -20,3 +20,14 @@ export function debugLog(entry: Record<string, unknown>): void {
     // Diagnostics only.
   }
 }
+
+/** For background work nobody awaits: its error goes to stderr and the debug
+ *  log instead of escaping as an unhandled rejection. */
+export function reportFailure(event: string, error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.error(`[omp-undo-redo] ${event}`, error);
+  debugLog({
+    event,
+    error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+  });
+}

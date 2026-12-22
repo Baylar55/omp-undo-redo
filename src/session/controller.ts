@@ -195,7 +195,7 @@ export async function initializeNavigation(
   // records itself: taking it from the branch too would record it twice.
   const extendFromBranch =
     historyLeafId !== undefined ||
-    (state.capture === undefined && state.pending === undefined && state.finalize === undefined);
+    (state.capture === undefined && state.turn?.phase !== "ready" && state.finalize === undefined);
   const leafId = historyLeafId === undefined ? ctx.sessionManager.getLeafId() : historyLeafId;
   if (!replaceExisting) {
     const current = state.navigation;
@@ -309,6 +309,7 @@ export async function turnBackend(
   services: ExtensionServices,
   typed: AnyContext,
   sessionId: string,
+  turnStartLeaf: string | null,
 ): Promise<FileBackend> {
   const state = stateOf(services, sessionId);
   const cached = state.backend;
@@ -333,6 +334,6 @@ export async function turnBackend(
   // while a turn still finalizes into it; the next turn tries again.
   if (state.finalize !== undefined || state.initialization !== undefined) return cached;
   if (state.navigation === undefined) return resolved;
-  await initializeNavigation(services, typed, true);
+  await initializeNavigation(services, typed, true, turnStartLeaf);
   return state.backend ?? resolved;
 }

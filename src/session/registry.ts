@@ -22,7 +22,7 @@ import {
 import type { SessionNavigation } from "./navigation.js";
 import type { ExtensionServices } from "./services.js";
 import { agentEnd, settleContinuation } from "./turn-end.js";
-import { beforeAgentStart, releasePending, toolCall } from "./turn-start.js";
+import { beforeAgentStart, dropTurn, releasePending, toolCall } from "./turn-start.js";
 
 /** Why `/undo` or `/redo` cannot run now, or the navigation to run it on. */
 export type CommandNavigation =
@@ -76,7 +76,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const tracked = new Set<string>([
       ...[...sessions].flatMap(([id, s]) => (s.navigation === undefined ? [] : [id])),
       ...[...sessions].flatMap(([id, s]) => (s.initialization === undefined ? [] : [id])),
-      ...[...sessions].flatMap(([id, s]) => (s.pending === undefined ? [] : [id])),
+      ...[...sessions].flatMap(([id, s]) => (s.turn?.phase === "ready" ? [id] : [])),
     ]);
     for (const sessionId of tracked) {
       const backend = sessions.get(sessionId)?.backend;
@@ -133,7 +133,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     // still unclaimed. Navigating now would revert the turn before it, and
     // the late finalize would then record this turn over the undone branch.
     if (
-      services.flags.runOpen &&
+      services.flags.run === "open" &&
       (await timedOutAfter(services.runEnd.promise, services.captureDeadlineMs))
     ) {
       return { status: "finalizing" };
@@ -162,7 +162,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       s.finalize === undefined ? [] : [s.finalize],
     );
     const guards: [Promise<unknown> | undefined, "capturing" | "finalizing"][] = [
-      [state?.capture?.complete, "capturing"],
+      [state?.capture?.captured, "capturing"],
       [finalizes.length > 0 ? Promise.all(finalizes) : undefined, "finalizing"],
     ];
     for (const [work, status] of guards) {
@@ -188,13 +188,8 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
 
   async function drainState(): Promise<void> {
     const detachedNavigations = navigations();
-    const detachedPending = [...sessions.values()].flatMap((s) =>
-      s.pending === undefined ? [] : [s.pending],
-    );
-    for (const s of sessions.values()) {
-      s.navigation = undefined;
-      s.pending = undefined;
-    }
+    const detachedPending = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
+    for (const s of sessions.values()) s.navigation = undefined;
     await suspendDetached(detachedNavigations, detachedPending);
   }
 
@@ -221,7 +216,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   async function drainLeftSession(typed: AnyContext, sessionId: string): Promise<void> {
     const state = stateOf(services, sessionId);
     for (;;) {
-      const busy = state.finalize ?? state.initialization ?? state.capture?.complete;
+      const busy = state.finalize ?? state.initialization ?? state.capture?.captured;
       if (!busy) break;
       await Promise.allSettled([busy]);
     }
@@ -231,11 +226,9 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     if (recordSessionId(services, state, sessionId) !== sessionId) return;
     const navigation = state.navigation;
     const backend = state.backend;
-    const left = state.pending;
+    const left = dropTurn(state);
     state.navigation = undefined;
-    state.pending = undefined;
     state.backend = undefined;
-    state.turnStartLeaf = undefined;
     // Nothing in flight (the loop above) and nothing left: drop the record, as
     // a later resume rebuilds it. Only this exact record: a concurrent release
     // of the same id may already have replaced it with a resumed session's.
@@ -267,14 +260,11 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     if (!isMainSession(services, typed)) return;
     const sessionId = liveSessionId(services, typed);
     const state = stateOf(services, sessionId);
-    const previousPending = state.pending;
-    state.pending = undefined;
-    if (previousPending) await releasePending(services, previousPending);
-    state.turnStartLeaf = undefined;
+    const abandoned = dropTurn(state);
     // An in-flight capture for this session no longer belongs to a live turn:
     // it self-releases on completion via the identity check in beginCapture.
     state.capture = undefined;
-    state.beforeSnapshotGate = undefined;
+    if (abandoned) await releasePending(services, abandoned);
     if (services.flags.closing) return;
     await initializeNavigation(services, typed, true);
   }
@@ -345,13 +335,10 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     services.flags.closing = true;
     services.flags.pendingNavigationSourceSessionId = null;
     const detachedNavigations = navigations();
-    const detachedPending = [...sessions.values()].flatMap((s) =>
-      s.pending === undefined ? [] : [s.pending],
-    );
+    const detachedPending = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
     for (const s of sessions.values()) {
       s.navigation = undefined;
       s.initialization = undefined;
-      s.pending = undefined;
     }
     shutdownPromise = (async () => {
       clearInterval(heartbeatTimer);
@@ -423,9 +410,8 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       await beforeAgentStart(services, typed);
     },
     agentStart: () => {
-      if (!services.flags.runOpen) services.runEnd = Promise.withResolvers<void>();
-      services.flags.runOpen = true;
-      services.flags.continuing = false;
+      if (services.flags.run !== "open") services.runEnd = Promise.withResolvers<void>();
+      services.flags.run = "open";
     },
     toolCall: (typed) => toolCall(services, typed),
     agentEnd: (typed, willContinue) => agentEnd(services, typed, willContinue),

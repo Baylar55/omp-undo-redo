@@ -12,48 +12,23 @@ import { snapshotRunnerEnv } from "../store/git-store.js";
 import { localHostIdentity, localRuntimeScope } from "../store/host-identity.js";
 import { GcQueue } from "../store/maintenance/gc.js";
 import { CheckpointOwnerRegistry } from "../store/owners.js";
-import type {
-  CwdGitRunnerFactory,
-  GitRepository,
-  GitRunner,
-  PendingTurnCheckpoint,
-} from "../types.js";
+import type { CwdGitRunnerFactory, GitRepository, GitRunner } from "../types.js";
 import type { SessionNavigation } from "./navigation.js";
+import type { Turn } from "./turn.js";
 
-export type PendingCapture = {
-  complete: Promise<void>;
-  checkpoint: PendingTurnCheckpoint | null;
-  /** Set when a finalize claims this capture. An owned capture's checkpoint
-   *  belongs to that finalize alone: it is never published into `pending`
-   *  (where the next turn would release it mid-finalize), and it is never
-   *  released by the capture itself. An unowned capture whose turn is gone
-   *  has no finalize coming, so it releases its own checkpoint. */
-  owned?: boolean;
-};
-
-/** One session's turn and navigation state. A field left `undefined` means
- *  "no entry": `turnStartLeaf` may hold `null` (a turn started on an empty
- *  session), which is a value, not an absence. */
+/** One session's turn and navigation state. The last three fields can name
+ *  three different turns: one finalizing, the next one capturing, and the
+ *  latest, which started while that capture ran. */
 export type SessionState = {
   navigation?: SessionNavigation;
   initialization?: Promise<SessionNavigation>;
   backend?: FileBackend;
-  /** The CURRENT turn's checkpoint while no finalize owns it. Anything left
-   *  here when the next turn starts is released: ownership is what keeps a
-   *  deferred finalize's checkpoint alive (see `PendingCapture.owned`). */
-  pending?: PendingTurnCheckpoint;
-  capture?: PendingCapture;
+  /** The latest turn, whatever its phase. */
+  turn?: Turn;
+  /** The turn whose before-snapshot is running, at most one per session. */
+  capture?: Turn;
+  /** The last claimed turn's finalize, queued behind the earlier ones. */
   finalize?: Promise<void>;
-  /** Leaf the current turn started from. Used to bind a checkpoint to the
-   *  turn that captured it: a deferred finalize whose checkpoint predates the
-   *  current turn is released, never recorded with the wrong leaf. */
-  turnStartLeaf?: string | null;
-  /** The current turn's in-flight before-snapshot. `before_agent_start`
-   *  stops waiting at the handler deadline, so the agent's tools can run while
-   *  git is still reading the workspace. Tool calls wait on `complete`; one
-   *  that gives up sets `late`, and the capture then discards its snapshot
-   *  (it may hold the turn's own edits) instead of recording a wrong baseline. */
-  beforeSnapshotGate?: { complete: Promise<void>; late: boolean };
 };
 
 export type OmpUndoRedoDependencies = {
@@ -104,7 +79,7 @@ export type ExtensionServices = {
    *  turn starts also holds that turn's edits, which makes it unrestorable.
    *  Never reset, so a session start cannot make a stale value match again. */
   turnSequence: number;
-  /** Settles at the `agent_end` that closes the open run (`flags.runOpen`).
+  /** Settles at the `agent_end` that closes the open run (`flags.run`).
    *  The host emits `agent_end` to extensions only after its own post-run
    *  maintenance, so `/undo` can find the host idle with the run's turn not
    *  yet claimed by a finalize; it waits on this. */
@@ -129,21 +104,22 @@ export type ExtensionServices = {
      *  subagent session (`ctx.agent.kind === "sub"`); see `isMainSession`. */
     servesMainSession: boolean;
     servesSubagent: boolean;
-    /** The host's agent loop is between `agent_start` and `agent_end`. One
-     *  loop per copy at a time, so not per session: a mid-run session switch
-     *  must not strand it. */
-    runOpen: boolean;
-    /** A `before_agent_start` since the last `agent_end` opened a turn. A
-     *  steering or follow-up message the host injects into a running loop
-     *  emits `before_agent_start` again, but the loop still ends with one
-     *  `agent_end`: with both flags set, that turn is already open. */
+    /** The host's agent loop. One per copy at a time, so not per session: a
+     *  mid-run session switch must not strand it.
+     *  - `open`: between `agent_start` and `agent_end`.
+     *  - `held`: the last `agent_end` held the turn open (`willContinue`, or
+     *    any one under Pi, `runsEndAtSettle`): the host may run a continuation
+     *    (retry, compaction resume, todo reminder) with no prompt of its own.
+     *    Its `agent_start` reopens the run; anything else first settles the
+     *    turn (`settleContinuation`). */
+    run: "idle" | "open" | "held";
+    /** A `before_agent_start` since the last settling `agent_end` opened a
+     *  turn. Not implied by `run`: a continuation the host starts after
+     *  `/undo` settled its turn runs without one. A steering or follow-up
+     *  message the host injects into a running loop emits
+     *  `before_agent_start` again, but the loop still ends with one
+     *  `agent_end`: in an `open` run with this set, it joins that turn. */
     turnOpen: boolean;
-    /** The last `agent_end` held the turn open (`willContinue`, or any one
-     *  under Pi, `runsEndAtSettle`): the host may run a
-     *  continuation (retry, compaction resume, todo reminder) with no prompt
-     *  of its own, so the turn stays open for it. Its `agent_start` clears
-     *  this; anything else first settles the turn (`settleContinuation`). */
-    continuing: boolean;
     /** This copy runs under Pi (`isPiSessionStart`): every `agent_end` holds
      *  the turn open, and `agent_settled` (or the next prompt, command or
      *  navigation) ends it. */
@@ -199,9 +175,8 @@ export function createServices(deps: OmpUndoRedoDependencies): ExtensionServices
       closing: false,
       servesMainSession: false,
       servesSubagent: false,
-      runOpen: false,
+      run: "idle",
       turnOpen: false,
-      continuing: false,
       runsEndAtSettle: false,
       pendingNavigationSourceSessionId: null,
     },

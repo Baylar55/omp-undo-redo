@@ -18,6 +18,20 @@ const layer = (files, forbidden) => ({
   },
 });
 
+const synchronous = (file, selector) => ({
+  files: [file],
+  rules: {
+    "no-restricted-syntax": [
+      "error",
+      {
+        selector,
+        message:
+          "One synchronous step: an await would split it. See docs/architecture.md (Turn phases).",
+      },
+    ],
+  },
+});
+
 const ALL = [
   "**/infra/**",
   "**/store/**",
@@ -69,6 +83,11 @@ export default [
   layer(["src/history/**/*.ts"], above("**/infra/**", "**/store/**")),
   layer(["src/runtime/**/*.ts"], above("**/infra/**")),
   layer(["src/session/**/*.ts"], ["**/host/**", "**/extension.js", "**/index.js"]),
+  synchronous("src/session/turn.ts", ":function[async=true]"),
+  synchronous(
+    "src/session/turn-end.ts",
+    "FunctionDeclaration[async=true][id.name=/^(agentEnd|beginFinalizeTurn|settleContinuation)$/]",
+  ),
   // host/ reaches session logic only through the SessionRegistry.
   layer(
     ["src/host/**/*.ts"],

@@ -1,13 +1,14 @@
 import type { AnyContext } from "../host-contract.js";
 import { timedOutAfter, track } from "../infra/async.js";
-import { debugLog } from "../infra/debug-log.js";
+import { debugLog, reportFailure } from "../infra/debug-log.js";
 import { prepareBeforeTurn } from "../snapshot/capture.js";
 import { releasePendingCheckpoint } from "../snapshot/checkpoint-refs.js";
 import { runCaptureGc } from "../store/maintenance/gc.js";
 import type { PendingTurnCheckpoint } from "../types.js";
 import { liveSessionId, notifySessionOnly, stateOf, turnBackend } from "./controller.js";
 import { gcKey, isMainSession } from "./housekeeping.js";
-import type { ExtensionServices, PendingCapture } from "./services.js";
+import type { ExtensionServices, SessionState } from "./services.js";
+import { Turn } from "./turn.js";
 
 export async function releasePending(
   services: ExtensionServices,
@@ -24,63 +25,59 @@ export async function releasePending(
   }
 }
 
-export function beginCapture(
+/** Detaches the session's latest turn, abandoning it unless `agent_end`
+ *  claimed it. Returns the checkpoint the caller must release. */
+export function dropTurn(state: SessionState): PendingTurnCheckpoint | undefined {
+  const checkpoint = state.turn?.abandon();
+  state.turn = undefined;
+  return checkpoint;
+}
+
+function beginCapture(
   services: ExtensionServices,
-  sessionId: string,
+  state: SessionState,
+  turn: Turn,
   task: () => Promise<PendingTurnCheckpoint>,
-): PendingCapture {
-  const state = stateOf(services, sessionId);
-  // Read before the task runs: the next turn may move turnStartLeaf on.
-  const parentLeafId = state.turnStartLeaf ?? null;
-  const { promise: complete, resolve } = Promise.withResolvers<void>();
-  const capture: PendingCapture = { complete, checkpoint: null };
+): void {
+  const { promise: captured, resolve } = Promise.withResolvers<void>();
+  turn.startCapture(captured);
+  state.capture = turn;
   void track(async () => {
     try {
-      // A capture that throws still owes its turn a boundary, or the turn
-      // drops out of the history and undo rewinds it with the turn before.
       const checkpoint = await task().catch((error: unknown): PendingTurnCheckpoint => {
         debugLog({
           event: "capture failed",
           error: error instanceof Error ? (error.stack ?? error.message) : String(error),
         });
-        return { kind: "session", reason: "before_snapshot_failed", parentLeafId };
+        return turn.boundaryOnly();
       });
-      // The capture's own turn is over once turnStartLeaf moved on. Its
-      // checkpoint then belongs to the finalize that claimed this capture —
-      // and to nobody at all if no `agent_end` ever claimed it (two
-      // `before_agent_start` events without one in between), in which case
-      // this is the only place left that can release it.
-      const ownTurn = state.turnStartLeaf === checkpoint.parentLeafId;
-      if (services.flags.closing || state.capture !== capture || !(ownTurn || capture.owned)) {
+      // Refused by a turn no `agent_end` ever claimed (two
+      // `before_agent_start` events without one in between): this is then the
+      // only place left that can release it.
+      if (services.flags.closing || state.capture !== turn || !turn.settle(checkpoint)) {
         await releasePending(services, checkpoint);
-      } else {
-        capture.checkpoint = checkpoint;
-        // `pending` holds only unowned checkpoints: publishing an owned one
-        // would let the next turn's `before_agent_start` release it while
-        // its finalize is still deferred.
-        if (ownTurn && !capture.owned) state.pending = checkpoint;
-        if (checkpoint.kind === "git") {
-          const { repository } = checkpoint;
-          const capturesInFlight = [...services.sessions.values()].filter(
-            (s) => s.capture !== undefined,
-          ).length;
-          if (services.gcQueue.countCapture(gcKey(repository), capturesInFlight > 1)) {
-            void track(
-              () => services.gcQueue.schedule(repository, runCaptureGc),
-              services.housekeepingOperations,
-            );
-          }
+      } else if (checkpoint.kind === "git") {
+        const { repository } = checkpoint;
+        const capturesInFlight = [...services.sessions.values()].filter(
+          (s) => s.capture !== undefined,
+        ).length;
+        if (services.gcQueue.countCapture(gcKey(repository), capturesInFlight > 1)) {
+          void track(
+            () => services.gcQueue.schedule(repository, runCaptureGc),
+            services.housekeepingOperations,
+          );
         }
       }
-    } catch {
-      // Nothing to unwind: the finally below unblocks waiters.
+    } catch (error) {
+      // Reported, never rethrown: nobody awaits this, and an unhandled
+      // rejection ends the host process. The checkpoint is not released here:
+      // the turn may already hold it.
+      reportFailure("capture settle failed", error);
     } finally {
       resolve();
-      if (state.capture === capture) state.capture = undefined;
+      if (state.capture === turn) state.capture = undefined;
     }
   }, services.activeOperations);
-  state.capture = capture;
-  return capture;
 }
 
 export async function beforeAgentStart(
@@ -90,42 +87,46 @@ export async function beforeAgentStart(
   if (services.flags.closing) return;
   if (!isMainSession(services, typed)) return;
   // A message steered into the running loop: its edits belong to the turn
-  // already open, whose checkpoint must stay pending until agent_end.
-  if (services.flags.runOpen && services.flags.turnOpen) return;
+  // already open, whose checkpoint must stay held until agent_end.
+  if (services.flags.run === "open" && services.flags.turnOpen) return;
   services.flags.turnOpen = true;
   const sessionId = liveSessionId(services, typed);
   const state = stateOf(services, sessionId);
-  const oldPending = state.pending;
-  state.pending = undefined;
-  state.beforeSnapshotGate = undefined;
-  if (oldPending) await releasePending(services, oldPending);
-
-  // Record the leaf this turn starts from, then bound concurrent captures:
-  // a turn that starts while the previous turn's capture is still in flight
-  // gets no new capture instead of stacking overlapping `git add` runs over
-  // the same workspace. Its boundary is recorded as session-only right
-  // here — leaving `pending` empty would drop the turn from the history
-  // entirely, because agent_end would then finalize the earlier turn's
-  // in-flight capture and this turn would produce no checkpoint at all.
   const turnStartLeaf = typed.sessionManager.getLeafId();
-  state.turnStartLeaf = turnStartLeaf;
-  services.turnSequence += 1;
-  if (state.capture !== undefined) {
-    state.pending = {
-      kind: "session",
-      reason: "before_snapshot_failed",
-      parentLeafId: turnStartLeaf,
-    };
+  // Started again with no run in between (an `agent_end` would have claimed
+  // it): OMP repeats this event for one prompt when its base system prompt
+  // changed meanwhile, and an aborted prompt can be sent again. The same turn,
+  // so its running snapshot is still the baseline and tool calls wait on it.
+  // Not a finished one: the user may have edited files since, and undo would
+  // revert those edits as the turn's.
+  const last = state.turn;
+  if (last?.phase === "capturing" && last.startLeaf === turnStartLeaf) {
+    await timedOutAfter(last.captured, services.captureDeadlineMs);
     return;
   }
+  const abandoned = dropTurn(state);
+  // Before any await: the host stops waiting for this handler after 30 s and
+  // runs the turn, whose tool calls and `agent_end` must find it.
+  const turn = new Turn(turnStartLeaf);
+  state.turn = turn;
+  services.turnSequence += 1;
+  // Bound concurrent captures: a turn that starts while an earlier turn's
+  // capture is still in flight gets no capture of its own instead of stacking
+  // overlapping `git add` runs over the same workspace.
+  if (state.capture !== undefined) turn.settle(turn.boundaryOnly());
+  // Its index is kept, so the snapshot below does not re-hash the workspace.
+  if (abandoned) await releasePending(services, abandoned, true);
+  if (turn.phase !== "opening") return;
 
-  const backend = await turnBackend(services, typed, sessionId);
+  const backend = await turnBackend(services, typed, sessionId, turnStartLeaf);
+  // Ended or dropped meanwhile (shutdown, a session start or switch): too late
+  // to capture.
+  if (turn.phase !== "opening") return;
   state.backend = backend;
   if (backend.kind === "session") {
     notifySessionOnly(services, typed, sessionId, backend.reason);
   }
-  const gate = { complete: Promise.resolve(), late: false };
-  const capture = beginCapture(services, sessionId, async () => {
+  beginCapture(services, state, turn, async () => {
     const prepared =
       backend.kind === "git"
         ? await prepareBeforeTurn(
@@ -136,9 +137,7 @@ export async function beforeAgentStart(
             backend.repository,
           )
         : { status: "session_only" as const, reason: backend.reason };
-    // Bound to the leaf recorded above, never a fresh getLeafId(): the
-    // finalize identity check and the pending-slot check both compare
-    // against that value.
+    // The leaf recorded above, never a fresh getLeafId(): the run has moved it.
     const checkpoint: PendingTurnCheckpoint =
       prepared.status === "git"
         ? { ...prepared.checkpoint, parentLeafId: turnStartLeaf }
@@ -146,24 +145,27 @@ export async function beforeAgentStart(
     // A tool ran before this snapshot finished, so it may contain the
     // turn's own edits: undo would "restore" them and report success.
     // Only the ref is wrong; the index is a valid stat cache of a real
-    // worktree read. Deleting it would make the next turn re-hash from
-    // scratch, overrun again, and never get a checkpoint.
-    if (checkpoint.kind === "git" && gate.late) {
+    // worktree read. Deleting it, or skipping the snapshot of a turn already
+    // `late`, would make the next turn re-hash from scratch, overrun again,
+    // and never get a checkpoint.
+    if (checkpoint.kind === "git" && turn.late) {
       await releasePending(services, checkpoint, true).catch(() => undefined);
-      return { kind: "session", reason: "before_snapshot_failed", parentLeafId: turnStartLeaf };
+      return turn.boundaryOnly();
     }
     return checkpoint;
   });
-  gate.complete = capture.complete;
-  state.beforeSnapshotGate = gate;
-  void capture.complete.then(() => {
-    if (state.beforeSnapshotGate === gate) state.beforeSnapshotGate = undefined;
-  });
-  await timedOutAfter(capture.complete, services.captureDeadlineMs);
+  await timedOutAfter(turn.captured, services.captureDeadlineMs);
 }
 
+/** `before_agent_start` stops waiting for the before-snapshot at the handler
+ *  deadline, so tools can be called while git still reads the workspace. */
 export async function toolCall(services: ExtensionServices, typed: AnyContext): Promise<void> {
-  const gate = services.sessions.get(liveSessionId(services, typed))?.beforeSnapshotGate;
-  if (!gate || gate.late || services.flags.closing) return;
-  if (await timedOutAfter(gate.complete, services.toolCallDeadlineMs)) gate.late = true;
+  const state = services.sessions.get(liveSessionId(services, typed));
+  const turn = state?.turn;
+  if (!turn || turn.late || services.flags.closing) return;
+  // The host already gave up on `before_agent_start`: do not hold its tools too.
+  if (turn.phase === "opening") turn.late = true;
+  // Only the turn's own snapshot: an earlier turn's never becomes its baseline.
+  if (state.capture !== turn) return;
+  if (await timedOutAfter(turn.captured, services.toolCallDeadlineMs)) turn.late = true;
 }

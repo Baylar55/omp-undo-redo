@@ -75,7 +75,7 @@ export function startBootHousekeeping(services: ExtensionServices): Promise<void
 export function activeSessionHashes(services: ExtensionServices): ReadonlySet<string> {
   const hashes = new Set<string>(services.explicitActiveHashes);
   for (const [sessionId, state] of services.sessions) {
-    if (state.navigation || state.pending || state.initialization) {
+    if (state.navigation || state.turn?.phase === "ready" || state.initialization) {
       hashes.add(checkpointNamespace(sessionId));
     }
   }

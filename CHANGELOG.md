@@ -10,9 +10,15 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 - **Undo and redo run one `git diff-tree` fewer.** The check that keeps ignored files untouched listed the changed paths with its own `diff-tree` and parser. It now reads the list restore already makes, and restore lists again only when pinned paths change the target.
 
+- **Sending an aborted prompt again no longer re-hashes the whole workspace.** The snapshot taken for the aborted prompt was discarded together with its index, so the next one started from scratch, which is slow in a large repository. The index is now kept.
+
 - **Startup skips a git process for each recently used store.** The boot and shutdown sweep for stores whose project folder is gone ran one git per store before checking whether the store had been used in the last 24 hours, which rules eviction out anyway. Recently used stores are now skipped first; idle ones are checked as before.
 
 ### Fixed
+
+- **`/undo` could report restored files while leaving a turn's edits in place.** Tools wait for the snapshot taken before their turn, but in two cases they did not, so the snapshot could already hold the turn's own edits and `/undo` said the files were restored without reverting them. The first is a prompt started twice while its snapshot was still running in a large repository: OMP does that when its system prompt changed meanwhile, and so does resending an aborted prompt. Its tools now wait, and `/undo` restores the files. The second is a turn whose start hung on git past OMP's 30 s limit. It is now recorded without a file snapshot, and `/undo` says its files were not restored.
+
+- **A turn whose start hung on git past that limit could be missing from the undo history, or in it twice.** One that ended while git still hung was not recorded, so the next `/undo` took back the turn before it as well. One whose start also opened a snapshot store that had been unavailable was recorded twice, so one `/undo` did nothing. It is now recorded once.
 
 - **A session idle for over 24 hours lost its reusable snapshot index.** Another OMP starting up deletes temp index folders untouched for 24 hours, and nothing touched the folder of a live but idle session. Its next turn then rebuilt the index from scratch, a slow snapshot in a large repository. A running OMP now touches its index folders every 10 minutes.
 
