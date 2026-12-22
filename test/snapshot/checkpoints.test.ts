@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { execFile, spawn } from "node:child_process";
+import type { SpawnOptions } from "node:child_process";
 import {
   mkdir,
   chmod,
@@ -918,6 +919,44 @@ describe("history-safe Git checkpoints", () => {
 
       await releaseCheckpoint(snap, checkpoint);
       await releasePersistentSnapshotIndices(["force-add-turn"]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an ignored file when git is killed while checking the ignore rules", async () => {
+    // Regression: the runner turned a signal kill into a plain exit 1, which
+    // `check-ignore` uses for "none ignored", so undo deleted the file.
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      await writeFile(join(cwd, ".gitignore"), ".env\n");
+      await git(["add", ".gitignore"]);
+      await git(["commit", "-qm", "ignore fixture"]);
+      await writeFile(join(cwd, ".env"), "SECRET=1\n");
+
+      const pending = pendingCheckpoint(
+        await prepareBeforeTurn(snap, "killed-ignore-turn", defaultPool),
+      );
+      await writeFile(join(cwd, ".gitignore"), "");
+      await writeFile(join(cwd, "tracked.txt"), "turn\n");
+      const { afterHash, beforeHash } = completedCheckpoint(
+        await finishAfterTurn(snap, pending, null, null, defaultPool),
+      );
+
+      let kills = 0;
+      const spawnGit = ((command: string, args: string[], options: SpawnOptions) => {
+        const child = spawn(command, args, options);
+        if (args.includes("check-ignore") && child.kill("SIGKILL")) kills += 1;
+        return child;
+      }) as typeof spawn;
+      const dying = createGitRunner(cwd, { env: snap.env, spawnGit });
+
+      expect(await applyCheckpoint(dying, afterHash, beforeHash)).toEqual({ status: "failed" });
+      expect(kills).toBeGreaterThan(0);
+      expect(await readFile(join(cwd, ".env"), "utf8")).toBe("SECRET=1\n");
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("turn\n");
+      await releasePersistentSnapshotIndices(["killed-ignore-turn"]);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
