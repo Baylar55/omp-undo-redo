@@ -103,6 +103,42 @@ A `runtime/<pid>/` whose `runtime.json` comes from another runtime scope (anothe
 
 `<storeRoot>/repos` is created owner-only (`0700`) and Private-Git stores set `core.sharedRepository=0600` (Git-mode snapshot objects take your repository's modes instead; see SECURITY.md), but private repositories created by an earlier version keep their original object modes. If the store was ever created with a permissive umask, close every OMP and Pi process, then delete `<storeRoot>/repos`. That deletes all undo file history; the store is recreated owner-only on next use.
 
+## Deleting snapshots old versions left in a repository
+
+Versions 1.6.4 and earlier kept a Git repository's snapshots in the repository itself: refs under `refs/omp-undo-redo/`, files under `.git/omp-undo-redo/`. 1.6.5 to 1.8.x moved them into the snapshot store at the next session start there; later versions leave them. Nothing expires them, their undo history is not loaded, and `git push --mirror`, `git clone --mirror` and `git bundle create --all` still export the refs, untracked files such as `.env.local` included.
+
+To move them, start one session with 1.8.1 in each such repository before upgrading; if you already upgraded, reinstall 1.8.1 for that session. To delete them instead, close every OMP and Pi process using the repository, then run this from its top folder. In bash, zsh or Git Bash:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/omp-undo-redo/ | git update-ref --stdin
+rm -rf "$(git rev-parse --git-common-dir)/omp-undo-redo"
+```
+
+In PowerShell:
+
+```powershell
+git for-each-ref --format='%(refname)' refs/omp-undo-redo/ | ForEach-Object { git update-ref -d $_ }
+Remove-Item -Recurse -Force (Join-Path (git rev-parse --git-common-dir) omp-undo-redo) -ErrorAction SilentlyContinue
+```
+
+With the refs gone nothing exports the snapshots, but their content stays in `.git/objects` until `git gc` prunes it. `git gc --prune=now` removes it at once; run it only while no other Git command is using the repository.
+
+## Deleting the old blob store
+
+Versions before 1.6 kept their blob store, which holds plaintext copies of workspace files, directly in the store root. 1.6.x deleted it once untouched for 7 days; 1.7.0 and later leave it, so it remains after an upgrade straight from 1.5.x or earlier. Nothing in 1.6 or later reads it.
+
+Close every 1.5.x OMP process first (deleting a live store loses its undo history), then delete these entries of the store root: `blobs`, `trees`, `refs`, `locks`, `leases`, `journals`, `history`, `git-indexes`. Keep `repos/`, `runtime/` and `debug.log`, which are current data. The store root is `~/.omp/omp-undo-redo` unless `OMP_UNDO_REDO_STORE_DIR` (or `OMP_UNDO_REDO_BLOB_DIR`) sets it, or `OMP_UNDO_REDO_RUNTIME_DIR` does without a store variable; the commands below use the default. In bash, zsh or Git Bash:
+
+```sh
+cd ~/.omp/omp-undo-redo && rm -rf blobs trees refs locks leases journals history git-indexes
+```
+
+In PowerShell:
+
+```powershell
+'blobs','trees','refs','locks','leases','journals','history','git-indexes' | ForEach-Object { Remove-Item -Recurse -Force (Join-Path "$HOME\.omp\omp-undo-redo" $_) -ErrorAction SilentlyContinue }
+```
+
 ## Collecting a debug trace
 
 Set `OMP_UNDO_REDO_DEBUG=1` before starting the agent to append every git command the extension runs (working directory, arguments, the environment overrides it sets, exit code, duration, and up to 8 KiB of stderr) as one JSON line to `<storeRoot>/debug.log`, along with the error of a turn whose recording failed. Lines are written synchronously, so a crash keeps the last ones. Stdin and stdout are never logged, so no file contents, but the working directory, the store paths, arguments and stderr name your folders, files and commit hashes: review the log before attaching it to an issue. The log is not rotated: turn it off once you have the trace.

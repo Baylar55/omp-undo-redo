@@ -14,17 +14,20 @@ it("links the troubleshooting guide of the version in package.json", () => {
   );
 });
 
+const guide = readFileSync(new URL("../docs/troubleshooting.md", import.meta.url), "utf8");
+// GitHub's anchors: lowercase, punctuation dropped, spaces to hyphens.
+const anchors = [...guide.matchAll(/^## (.+)$/gm)].map(([, heading]) =>
+  heading
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .replace(/\s/g, "-"),
+);
+const linkedAnchors = (text: string) =>
+  [...text.matchAll(/troubleshooting\.md#([\w-]+)/g)].map(([, anchor]) => anchor);
+
 // A released tag's guide cannot be corrected: a heading renamed without its
 // link would leave that version's link broken for good.
 it("links only to headings the guide has", () => {
-  const guide = readFileSync(new URL("../docs/troubleshooting.md", import.meta.url), "utf8");
-  // GitHub's anchors: lowercase, punctuation dropped, spaces to hyphens.
-  const anchors = [...guide.matchAll(/^## (.+)$/gm)].map(([, heading]) =>
-    heading
-      .toLowerCase()
-      .replace(/[^\w\s-]/g, "")
-      .replace(/\s/g, "-"),
-  );
   // Between them these two messages carry every link.
   const messages = [
     gitFailedMessage("undo", { status: "git_failed", failure: "linked", linkedFiles: ["a.txt"] }),
@@ -36,9 +39,16 @@ it("links only to headings the guide has", () => {
       targetHash: "b",
     }),
   ].join("\n");
-  const linked = [...messages.matchAll(/troubleshooting\.md#([\w-]+)/g)].map(
-    ([, anchor]) => anchor,
-  );
+  const linked = linkedAnchors(messages);
   expect(linked).toHaveLength(3);
   expect(anchors).toEqual(expect.arrayContaining(linked));
 });
+
+it.each(["CHANGELOG.md", "SECURITY.md", "README.md", "docs/architecture.md"])(
+  "%s links only to headings the guide has",
+  (file) => {
+    const linked = linkedAnchors(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
+    expect(linked).not.toHaveLength(0);
+    expect(anchors).toEqual(expect.arrayContaining(linked));
+  },
+);

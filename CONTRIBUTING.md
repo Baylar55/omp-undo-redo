@@ -28,6 +28,7 @@ Follow [`RELEASE.md`](./RELEASE.md) for version changes, protected-branch integr
 - Add or update deterministic tests for new observable behavior.
 - Keep `/undo` and `/redo` semantics and their documented limitations accurate.
 - Keep documentation and `CHANGELOG.md` consistent with the implementation.
+- Write one sentence per change in `CHANGELOG.md`, about what the user notices. The cause, the fix and measurements go in the pull request; steps the user must take go in `docs/troubleshooting.md`, linked from the entry.
 - Ensure CI passes and request review from a maintainer.
 
 By participating, you agree to follow the [Code of Conduct](./CODE_OF_CONDUCT.md). Security issues must follow [SECURITY.md](./SECURITY.md), not the public issue tracker.
