@@ -53,7 +53,7 @@ src/
 ├── index.ts                     package entry: default + type
 ├── extension.ts                 ompUndoRedo(): builds services, registry, registers events/commands
 ├── types.ts                     shared domain types
-├── shared-texts.ts              texts host/ and session/ share: UNAVAILABLE_TEXTS, manualRestoreMessage
+├── shared-texts.ts              texts host/ and session/ share: UNAVAILABLE_TEXTS, manualRestoreMessage, TROUBLESHOOTING_URL
 ├── host-contract.ts             host assumptions: deadlines, AnyContext, landing rule, session_exit
 │
 ├── infra/

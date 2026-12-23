@@ -13,6 +13,7 @@ import type {
 } from "../../src/types.js";
 import { reconstructSessionHistory } from "../../src/history/reconstruct.js";
 import { recoverInterruptedRestore } from "../../src/session/recovery.js";
+import { TROUBLESHOOTING_URL } from "../../src/shared-texts.js";
 
 function mockGit(): GitRunner {
   return async () => ({ stdout: "", stderr: "", code: 0 });
@@ -640,9 +641,8 @@ describe("runNavigation", () => {
   ] as const)(
     "names the store and both snapshots when a %s may leave files between them",
     async (direction, verb, done, restore) => {
-      const steps = `Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${direction}) and ${restore.targetHash} (its result). Steps: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#restoring-files-after-an-interrupted-undo-or-redo`;
-      const debugHint =
-        "To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#collecting-a-debug-trace";
+      const steps = `Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${direction}) and ${restore.targetHash} (its result). Steps: ${TROUBLESHOOTING_URL}#restoring-files-after-an-interrupted-undo-or-redo`;
+      const debugHint = `To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`;
       type Stub = (
         sourceHash: string,
       ) => { status: "applied" } | { status: "failed"; interrupted?: true };

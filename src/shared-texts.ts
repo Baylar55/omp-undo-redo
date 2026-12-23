@@ -25,9 +25,14 @@ function sessionReason(cause: string): UnavailableTexts {
   return { result: `the ${cause}`, notice: sessionLost(`The ${cause}`) };
 }
 
+/** Pinned to this version's tag: the steps on main may describe a newer store.
+ *  The tag is always `v` + package.json's version (test/shared-texts.test.ts). */
+export const TROUBLESHOOTING_URL =
+  "https://github.com/Baylar55/omp-undo-redo/blob/v1.8.1/docs/troubleshooting.md";
+
 /** How to finish a restore by hand; continues a message about /`id`. */
 export function manualRestoreMessage(id: ActionId, restore: ManualRestore): string {
-  return ` Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${id}) and ${restore.targetHash} (its result). Steps: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#restoring-files-after-an-interrupted-undo-or-redo`;
+  return ` Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${id}) and ${restore.targetHash} (its result). Steps: ${TROUBLESHOOTING_URL}#restoring-files-after-an-interrupted-undo-or-redo`;
 }
 
 /** Every user-facing text for a reason. Rows spelled out in full word the

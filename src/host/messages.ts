@@ -1,5 +1,5 @@
 import type { CommandNavigation } from "../session/registry.js";
-import { manualRestoreMessage } from "../shared-texts.js";
+import { TROUBLESHOOTING_URL, manualRestoreMessage } from "../shared-texts.js";
 import type { ActionId, NavigationResult } from "../types.js";
 
 interface NavigationVerbs {
@@ -80,8 +80,7 @@ export function restoredFilesMessage(paths: readonly string[]): string {
   return paths.length > 0 ? ` Restored files: ${listed(paths)}.` : " No files changed.";
 }
 
-const DEBUG_TRACE_HINT =
-  "To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#collecting-a-debug-trace";
+const DEBUG_TRACE_HINT = `To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`;
 
 export function gitFailedMessage(
   id: ActionId,
@@ -92,7 +91,7 @@ export function gitFailedMessage(
     case "conflict":
       return `${verbs.conflict}${outcome.conflictedFiles.length > 0 ? ` Conflicting files: ${listed(outcome.conflictedFiles)}.` : ""}`;
     case "linked":
-      return `${verbs.linked} Linked files: ${listed(outcome.linkedFiles)}. Replace the link with a real folder to restore them: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#undo-or-redo-refused-files-under-a-symlink-or-junction`;
+      return `${verbs.linked} Linked files: ${listed(outcome.linkedFiles)}. Replace the link with a real folder to restore them: ${TROUBLESHOOTING_URL}#undo-or-redo-refused-files-under-a-symlink-or-junction`;
     case "interrupted":
       return `Could not restore the Git checkpoint: writing the files did not finish and the worktree is not back where it started, so some files may be left changed; undo history was left as it was.${manualRestoreMessage(id, outcome)} ${DEBUG_TRACE_HINT}`;
     case "failed":

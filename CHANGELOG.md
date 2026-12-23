@@ -14,6 +14,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here.
 
 - **Startup skips a git process for each recently used store.** The boot and shutdown sweep for stores whose project folder is gone ran one git per store before checking whether the store had been used in the last 24 hours, which rules eviction out anyway. Recently used stores are now skipped first; idle ones are checked as before.
 
+- **Help links in messages open the troubleshooting guide of the installed version.** They pointed at the guide on `main`, whose recovery steps can describe a newer version than the one that wrote your snapshots. 1.8.1 and earlier still link to `main`.
+
 ### Fixed
 
 - **`/undo` could report restored files while leaving a turn's edits in place.** Tools wait for the snapshot taken before their turn, but in two cases they did not, so the snapshot could already hold the turn's own edits and `/undo` said the files were restored without reverting them. The first is a prompt started twice while its snapshot was still running in a large repository: OMP does that when its system prompt changed meanwhile, and so does resending an aborted prompt. Its tools now wait, and `/undo` restores the files. The second is a turn whose start hung on git past OMP's 30 s limit. It is now recorded without a file snapshot, and `/undo` says its files were not restored.

@@ -21,6 +21,7 @@ import {
   snapshotEnv,
 } from "../helpers/index.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
+import { TROUBLESHOOTING_URL } from "../../src/shared-texts.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -480,7 +481,7 @@ describe("temp-directory failure resilience", () => {
       expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(fileContentBefore);
       expect(await rawGit(cwd, ["rev-parse", "HEAD^{tree}"])).toBe(headTreeBefore);
       expect(ctx.ui.notifications.at(-1)?.message).toBe(
-        "Could not restore the Git checkpoint. To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#collecting-a-debug-trace",
+        `Could not restore the Git checkpoint. To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`,
       );
       // The notice points here: a failure no git command records must still be logged.
       const log = await readFile(join(process.env.OMP_UNDO_REDO_STORE_DIR!, "debug.log"), "utf8");
