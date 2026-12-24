@@ -215,15 +215,32 @@ instead of re-hashing the workspace.
 
 ### Snapshot timing
 
-Every wait has a limit; hosts embedding the extension can change the defaults. All stay under OMP's
-30 s limit on extension handlers, so a very large or slow workspace cannot time the extension out.
+Every wait has a limit; hosts embedding the extension can change the defaults. Each stays under OMP's
+30 s limit on extension handlers, so a very large or slow workspace cannot time the extension out. A
+prompt sent during an undo or redo is the exception: its waits add up (25 s, then 3 s for its own
+snapshot, plus resolving the repository). If OMP stops waiting for it, the turn is at worst recorded
+session-only.
 
 | What waits                                                                                | Limit              | When the limit is reached                                                                                                                                |
 | ----------------------------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Prompt start (`before_agent_start`) and turn end (`agent_end`), for an in-flight snapshot | 3 s                | The snapshot keeps running in the background; the turn's undo boundary is recorded when it finishes.                                                     |
 | `/undo` and `/redo`, for an in-flight snapshot or any session's unfinished after-snapshot | 3 s per wait       | Nothing changes; the command says to try again shortly instead of acting on a half-recorded state.                                                       |
 | Each tool call, for the turn's before-snapshot                                            | 25 s per tool call | The tool runs; the snapshot is discarded and the turn is recorded session-only, so `/undo` moves the conversation back and says files were not restored. |
+| Prompt start (`before_agent_start`), for a running `/undo` or `/redo`                     | 25 s               | The turn starts, but its before-snapshot, and with it the turn's tool calls, still wait for the command.                                                 |
 | Turn end (`agent_end`), for the after-snapshot and history write                          | 25 s               | They finish in the background.                                                                                                                           |
+
+A before-snapshot never starts while an undo or redo runs in any session of the process: it would
+record half-restored files as the pre-turn state. A run with no prompt of its own holds only its
+tool calls for that, not its `agent_start` handler: OMP delivers the undo's own
+`session_before_tree` after that handler, so each would wait for the other. Such a run, and a prompt
+that outwaited the command, keeps the leaf it started from: if the undo then moves the conversation,
+undoing that turn restores the right files but lands on the undone branch.
+
+The host decides which of the two wins. OMP 19.4.6 hands the prompt back once the undo moved the
+session. Pi's terminal UI starts no typed prompt while a command runs, so there only RPC and SDK
+clients can overlap the two: Pi 1.11.0 then refuses to move the session, so the undo puts its files
+back, reports that it was cancelled, and the prompt starts from there; Pi 0.73.1 moves the session,
+and the prompt starts where the undo landed.
 
 Tools wait because a tool that edits a file before Git has read it would make the snapshot record
 the edit as the pre-turn state; recording the turn session-only is safer than restoring a wrong

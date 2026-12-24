@@ -47,8 +47,10 @@ export type OmpUndoRedoDependencies = {
    *  redo also wait this long for a started run's late `agent_end`, and then
    *  for the host to report idle. */
   captureDeadlineMs?: number;
-  /** How long a `tool_call` waits for the turn's before-snapshot. Must stay
-   *  under the host's 30 s `tool_call` cap, which blocks the tool on timeout. */
+  /** How long a `tool_call` waits for the turn's before-snapshot, and a prompt
+   *  for a running undo or redo. Must stay under the host's 30 s cap, which
+   *  blocks the tool on timeout. A prompt's other waits come on top: up to
+   *  `captureDeadlineMs` for its snapshot, and git resolving the repository. */
   toolCallDeadlineMs?: number;
   /** How long `agent_end` waits for the turn's finalize (after-snapshot and
    *  history write) before returning. Must stay under the host's 30 s handler

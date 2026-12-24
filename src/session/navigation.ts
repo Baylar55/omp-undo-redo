@@ -46,6 +46,7 @@ export class SessionNavigation {
   private expectedTreeNavigation: ExpectedTreeNavigation | null = null;
   private readonly gitForRepository: GitRunnerFactory;
   private navigationTail: Promise<void> = Promise.resolve();
+  private restoreTail: Promise<void> = Promise.resolve();
   private stateChanged: (state: NavigationState) => Promise<void>;
   private readonly applyGit: ApplyCheckpoint;
   private intents: RestoreIntentPort;
@@ -128,6 +129,22 @@ export class SessionNavigation {
       () => undefined,
     );
     return result;
+  }
+
+  private serializeRestore(operation: () => Promise<NavigationResult>): Promise<NavigationResult> {
+    const result = this.serializeNavigation(operation);
+    this.restoreTail = this.navigationTail;
+    return result;
+  }
+
+  /** Settles once no undo or redo is left, one asked for meanwhile included.
+   *  Never rejects. */
+  async restored(): Promise<void> {
+    let tail: Promise<void>;
+    do {
+      tail = this.restoreTail;
+      await tail;
+    } while (tail !== this.restoreTail);
   }
 
   private async navigateTo(targetId: string): Promise<TreeNavigationResult> {
@@ -365,7 +382,7 @@ export class SessionNavigation {
   }
 
   undo(): Promise<NavigationResult> {
-    return this.serializeNavigation(() => this.performUndo());
+    return this.serializeRestore(() => this.performUndo());
   }
 
   private async performUndo(): Promise<NavigationResult> {
@@ -407,7 +424,7 @@ export class SessionNavigation {
   }
 
   redo(): Promise<NavigationResult> {
-    return this.serializeNavigation(() => this.performRedo());
+    return this.serializeRestore(() => this.performRedo());
   }
 
   private async performRedo(): Promise<NavigationResult> {

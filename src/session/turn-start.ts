@@ -33,6 +33,12 @@ export function dropTurn(state: SessionState): PendingTurnCheckpoint | undefined
   return checkpoint;
 }
 
+/** Settles once no undo or redo is running, in any session: they share the
+ *  workspace. Never rejects. */
+export async function restoresSettled(services: ExtensionServices): Promise<void> {
+  await Promise.all([...services.sessions.values()].map((s) => s.navigation?.restored()));
+}
+
 function beginCapture(
   services: ExtensionServices,
   state: SessionState,
@@ -132,6 +138,14 @@ export async function beforeAgentStart(
     notifySessionOnly(services, typed, sessionId, backend.reason);
   }
   beginCapture(services, state, turn, async () => {
+    // Half-restored files are no baseline. Waited for here as well as in the
+    // registry: that wait is bounded, and a run with no prompt never had it.
+    // shortcut: a turn that waits only here keeps the leaf it started from. If
+    // the undo then moves the conversation, undoing the turn lands on the
+    // undone branch (its files are right); take the undo's landing leaf if
+    // users hit that.
+    await restoresSettled(services);
+    if (services.flags.closing) return turn.boundaryOnly();
     const prepared =
       backend.kind === "git"
         ? await prepareBeforeTurn(
@@ -163,7 +177,9 @@ export async function beforeAgentStart(
 }
 
 /** A run with no prompt of its own (`/retry`, a wake) gets its own turn, or its
- *  edits would belong to none. A run that continues an open turn joins it. */
+ *  edits would belong to none. A run that continues an open turn joins it.
+ *  Never waits out a running undo: OMP delivers that undo's own
+ *  `session_before_tree` only after this handler. Its tool calls wait instead. */
 export function agentStart(services: ExtensionServices, typed: AnyContext): Promise<void> {
   const sessionId = liveSessionId(services, typed);
   if (services.sessions.get(sessionId)?.turn?.open) return Promise.resolve();

@@ -22,7 +22,14 @@ import {
 import type { SessionNavigation } from "./navigation.js";
 import type { ExtensionServices } from "./services.js";
 import { agentEnd, settleContinuation } from "./turn-end.js";
-import { agentStart, beforeAgentStart, dropTurn, releasePending, toolCall } from "./turn-start.js";
+import {
+  agentStart,
+  beforeAgentStart,
+  dropTurn,
+  releasePending,
+  restoresSettled,
+  toolCall,
+} from "./turn-start.js";
 
 /** Why `/undo` or `/redo` cannot run now, or the navigation to run it on. */
 export type CommandNavigation =
@@ -421,6 +428,9 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       // that turn; no event marks the cancel any sooner.
       if (isMainSession(services, typed)) services.flags.pendingNavigationSourceSessionId = null;
       await settleContinuation(services, typed);
+      // The whole command, not just its file writes: the turn starts at the
+      // leaf a running undo or redo lands on.
+      await timedOutAfter(restoresSettled(services), services.toolCallDeadlineMs);
       await beforeAgentStart(services, typed);
     },
     // Leaves `pendingNavigationSourceSessionId` set, unlike a prompt: OMP can
