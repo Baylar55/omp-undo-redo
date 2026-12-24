@@ -72,8 +72,15 @@ export type NavigationResult =
   | ({ status: "rollback_failed" } & ManualRestore);
 
 /** The snapshots to restore files from by hand: undo history still points
- *  at `sourceHash`, `targetHash` is the command's result. */
-export type ManualRestore = { storeDir: string; sourceHash: string; targetHash: string };
+ *  at `sourceHash`, `targetHash` is the command's result. `savedEdits`: a
+ *  folder with copies, as they were before the command, of the files the user
+ *  had edited since the snapshot; restoring by hand overwrites those edits. */
+export type ManualRestore = {
+  storeDir: string;
+  sourceHash: string;
+  targetHash: string;
+  savedEdits?: string;
+};
 
 export type ActionId = "undo" | "redo";
 

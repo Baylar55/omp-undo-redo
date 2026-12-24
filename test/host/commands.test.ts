@@ -645,7 +645,7 @@ describe("runNavigation", () => {
       const debugHint = `To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`;
       type Stub = (
         sourceHash: string,
-      ) => { status: "applied" } | { status: "failed"; interrupted?: true };
+      ) => { status: "applied" } | { status: "failed"; interrupted?: true; savedEdits?: string };
       const run = async (cancelled: boolean, apply: Stub) => {
         const session = port();
         const intents: string[] = [];
@@ -713,6 +713,28 @@ describe("runNavigation", () => {
           level: "error",
         },
       ]);
+
+      // The steps would overwrite the user's own edits: both messages name the copies.
+      const savedEdits = "saved-edits";
+      const edits = ` The steps overwrite your own later edits to these files; copies that still have them are in ${savedEdits}`;
+      const failed = { status: "failed", interrupted: true, savedEdits } as const;
+      const midApplyEdited = await run(false, () => failed);
+      expect(midApplyEdited.outcome).toEqual({
+        status: "git_failed",
+        failure: "interrupted",
+        ...restore,
+        savedEdits,
+      });
+      expect(midApplyEdited.notifications[0].message).toContain(`${steps}${edits} ${debugHint}`);
+      const compensationEdited = await run(true, (sourceHash) =>
+        sourceHash === restore.sourceHash ? { status: "applied" } : failed,
+      );
+      expect(compensationEdited.outcome).toEqual({
+        status: "rollback_failed",
+        ...restore,
+        savedEdits,
+      });
+      expect(compensationEdited.notifications[0].message).toContain(`${steps}${edits}`);
 
       // Nothing left changed: no manual steps, just the debug hint.
       const early = await run(false, () => ({ status: "failed" }));

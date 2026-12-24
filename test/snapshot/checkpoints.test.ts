@@ -3450,6 +3450,143 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
+  describe("files the user edited after the turn, when a restore fails", () => {
+    const file = (first: string, last = "l10") =>
+      `${[first, "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", last].join("\n")}\n`;
+    const mine = file("turn", "mine");
+
+    /** A turn over `names` that the user then edited at the last line, and
+     *  over `model.dat`, whose before content git cannot write: a real
+     *  `git apply` deletes every file, then stops at it. */
+    async function editedTurn(names: readonly string[], attributes = "") {
+      const { cwd, git, snap } = await makeRepo();
+      await initializeBranch(git, cwd);
+      await git(["config", "filter.picky.clean", "cat"]);
+      await git(["config", "filter.picky.smudge", "grep -v ^A"]);
+      await git(["config", "filter.picky.required", "true"]);
+      await writeFile(join(cwd, ".gitattributes"), `*.dat filter=picky\n${attributes}`);
+      for (const name of names) {
+        await mkdir(join(cwd, name, ".."), { recursive: true });
+        await writeFile(join(cwd, name), file("base"));
+      }
+      await writeFile(join(cwd, "model.dat"), "A\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "edited", defaultPool));
+      for (const name of names) await writeFile(join(cwd, name), file("turn"));
+      await writeFile(join(cwd, "model.dat"), "B\n");
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+      for (const name of names) await writeFile(join(cwd, name), mine);
+      /** `snap`, except that `mutate` stands in for (or follows) apply. */
+      const failing = (mutate: () => Promise<void>, real = false): GitRunner =>
+        Object.assign(
+          async (args: string[], options?: Parameters<GitRunner>[1]) => {
+            if (!args.includes("apply") || args.includes("--check") || args.includes("-R")) {
+              return snap(args, options);
+            }
+            if (real) await snap(args, options);
+            await mutate();
+            return { stdout: "", stderr: "error: cannot write", code: 1 };
+          },
+          { cwd: snap.cwd, env: snap.env },
+        );
+      const undo = (runner: GitRunner = snap) =>
+        applyCheckpoint(runner, after.afterHash, after.beforeHash);
+      const read = (name: string) => readFile(join(cwd, name), "utf8");
+      return { cwd, git, undo, failing, read };
+    }
+
+    it("keeps the edits of files git apply deleted and of files it rewrote", async () => {
+      // Regression: the rollback restored the snapshot, which has no such edit.
+      // Written before model.dat (names git's `--include` would read as globs)
+      // and never written again, respectively.
+      const names = ["a.txt", "dir/[b].txt", "dir/sp ace ü.txt", "z.txt"];
+      const { cwd, undo, read } = await editedTurn(names);
+      try {
+        expect(await undo()).toEqual({ status: "failed" });
+        for (const name of names) expect(await read(name)).toBe(mine);
+        expect(await read("model.dat")).toBe("B\n");
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("reads line endings git converted as the same content", async () => {
+      const { cwd, undo, read } = await editedTurn(["a.txt"], "*.txt text eol=crlf\n");
+      try {
+        expect(await undo()).toEqual({ status: "failed" });
+        expect((await read("a.txt")).replaceAll("\r\n", "\n")).toBe(mine);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps the edits when git cannot tell which files have any", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["a.txt"]);
+      const inner = failing(() => rm(join(cwd, "a.txt")));
+      const unhashed: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) =>
+          args.includes("hash-object")
+            ? { stdout: "", stderr: "fatal: could not open", code: 128 }
+            : inner(args, options),
+        { cwd: inner.cwd, env: inner.env },
+      );
+      try {
+        expect(await undo(unhashed)).toEqual({ status: "failed" });
+        expect(await read("a.txt")).toBe(mine);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("spares a file saved meanwhile, and names a folder with the earlier edits", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["sub/b.txt", "z.txt"]);
+      let savedEdits: string | undefined;
+      try {
+        const result = await undo(
+          failing(async () => {
+            await rm(join(cwd, "sub"), { recursive: true });
+            await writeFile(join(cwd, "z.txt"), "saved meanwhile\n");
+          }),
+        );
+        if (result.status === "failed") savedEdits = result.savedEdits;
+        expect(result).toEqual({
+          status: "failed",
+          interrupted: true,
+          savedEdits: expect.stringContaining("omp-undo-redo-edits-"),
+        });
+        expect(await read("z.txt")).toBe("saved meanwhile\n");
+        expect(await read("sub/b.txt")).toBe(mine);
+        for (const name of ["sub/b.txt", "z.txt"]) {
+          expect(await readFile(join(savedEdits!, name), "utf8")).toBe(mine);
+        }
+        // It now sits directly in the shared temp directory. Created as the
+        // parent of `sub`, the first file's folder.
+        if (process.platform !== "win32") {
+          expect((await stat(savedEdits!)).mode & 0o777).toBe(0o700);
+        }
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        if (savedEdits) await rm(savedEdits, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps an edit made to a file after git apply rewrote it", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["a.txt"]);
+      const both = (first: string) => file(first, "mine\nsaved meanwhile");
+      let savedEdits: string | undefined;
+      try {
+        const result = await undo(failing(() => writeFile(join(cwd, "a.txt"), both("base")), true));
+        if (result.status === "failed") savedEdits = result.savedEdits;
+        expect(await read("a.txt")).toBe(both("turn"));
+        expect(savedEdits).toBeDefined();
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        if (savedEdits) await rm(savedEdits, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("fails and rolls back when git apply exits 0 but could not delete a file", async () => {
     // Regression: git only warns when it cannot unlink a file (Windows, file
     // held open) and still exits 0.

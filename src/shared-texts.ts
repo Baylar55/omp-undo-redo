@@ -32,7 +32,10 @@ export const TROUBLESHOOTING_URL =
 
 /** How to finish a restore by hand; continues a message about /`id`. */
 export function manualRestoreMessage(id: ActionId, restore: ManualRestore): string {
-  return ` Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${id}) and ${restore.targetHash} (its result). Steps: ${TROUBLESHOOTING_URL}#restoring-files-after-an-interrupted-undo-or-redo`;
+  const edits = restore.savedEdits
+    ? ` The steps overwrite your own later edits to these files; copies that still have them are in ${restore.savedEdits}`
+    : "";
+  return ` Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${id}) and ${restore.targetHash} (its result). Steps: ${TROUBLESHOOTING_URL}#restoring-files-after-an-interrupted-undo-or-redo${edits}`;
 }
 
 /** Every user-facing text for a reason. Rows spelled out in full word the

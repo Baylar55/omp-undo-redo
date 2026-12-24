@@ -301,12 +301,27 @@ export class SessionNavigation {
   }
 
   /** Restoring the `target` snapshot: the snapshots a user restores from by
-   *  hand when the files were left between them. */
-  private manualRestore(checkpoint: GitCheckpoint, target: "before" | "after"): ManualRestore {
+   *  hand when `failed` left the files between them. */
+  private manualRestore(
+    checkpoint: GitCheckpoint,
+    target: "before" | "after",
+    failed?: CheckpointApplyResult,
+  ): ManualRestore {
     const { storeDir } = checkpoint.repository;
+    const savedEdits = failed?.status === "failed" ? failed.savedEdits : undefined;
     return target === "before"
-      ? { storeDir, sourceHash: checkpoint.afterHash, targetHash: checkpoint.beforeHash }
-      : { storeDir, sourceHash: checkpoint.beforeHash, targetHash: checkpoint.afterHash };
+      ? {
+          storeDir,
+          sourceHash: checkpoint.afterHash,
+          targetHash: checkpoint.beforeHash,
+          savedEdits,
+        }
+      : {
+          storeDir,
+          sourceHash: checkpoint.beforeHash,
+          targetHash: checkpoint.afterHash,
+          savedEdits,
+        };
   }
 
   private async saveIntent(direction: "undo" | "redo", checkpoint: GitCheckpoint): Promise<void> {
@@ -369,7 +384,7 @@ export class SessionNavigation {
     const applied = await this.applyFileCheckpoint(checkpoint, "before");
     if (applied.status !== "applied") {
       await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "before"));
+      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "before", applied));
     }
     if (!(await this.navigateSession(target))) {
       const compensated = await this.applyFileCheckpoint(checkpoint, "after");
@@ -379,7 +394,10 @@ export class SessionNavigation {
       // result names the snapshots to restore from instead.
       await this.clearIntent();
       if (compensated.status !== "applied")
-        return { status: "rollback_failed", ...this.manualRestore(checkpoint, "before") };
+        return {
+          status: "rollback_failed",
+          ...this.manualRestore(checkpoint, "before", compensated),
+        };
       return { status: "cancelled" };
     }
     this.currentIndex--;
@@ -406,14 +424,17 @@ export class SessionNavigation {
     const applied = await this.applyFileCheckpoint(checkpoint, "after");
     if (applied.status !== "applied") {
       await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "after"));
+      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "after", applied));
     }
     if (!(await this.navigateSession(checkpoint.leafId))) {
       const compensated = await this.applyFileCheckpoint(checkpoint, "before");
       // Cleared even when this fails: see performUndo.
       await this.clearIntent();
       if (compensated.status !== "applied")
-        return { status: "rollback_failed", ...this.manualRestore(checkpoint, "after") };
+        return {
+          status: "rollback_failed",
+          ...this.manualRestore(checkpoint, "after", compensated),
+        };
       return { status: "cancelled" };
     }
     this.currentIndex++;

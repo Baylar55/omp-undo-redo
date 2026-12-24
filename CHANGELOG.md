@@ -37,6 +37,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - An older version could overwrite history written by a newer one; from this release on, history in a newer format is left untouched.
 - A tampered history file could change other sessions' snapshots.
 - Custom `gitRunnerFactory`: a failed restore was not rolled back when the runner had no `cwd`.
+- A failed `/undo` or `/redo` could lose your own later edits to the turn's files; they are now put back, and if that is not possible the message names a folder with copies.
 
 ### Removed
 

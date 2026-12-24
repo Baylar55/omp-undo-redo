@@ -1,7 +1,10 @@
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants, copyFile, lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
+import { withRetry } from "../infra/async.js";
+import { HELD_OPEN_RETRY, heldOpen, renameWithRetry } from "../infra/fs.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
 import { autocrlfSetting, autocrlfOffConfig } from "./markers.js";
@@ -41,8 +44,9 @@ export type CheckpointApplyResult =
   | { status: "conflict"; conflictedFiles: string[] }
   | { status: "linked"; linkedFiles: string[] }
   /** `interrupted`: `git apply` wrote, and the worktree is not back where
-   *  `sourceHash` applies: files may sit between the snapshots. */
-  | { status: "failed"; interrupted?: true };
+   *  `sourceHash` applies: files may sit between the snapshots. `savedEdits`:
+   *  see `ManualRestore`. */
+  | { status: "failed"; interrupted?: true; savedEdits?: string };
 
 /** Restores `targetHash`'s content over a worktree that currently matches
  *  `sourceHash`, via a patch instead of a checkout so the index is untouched.
@@ -86,7 +90,7 @@ export async function applyCheckpoint(
     checkOnly,
   );
   if (applied === "failed") return { status: "failed" };
-  if (applied === "interrupted") return { status: "failed", interrupted: true };
+  if ("interrupted" in applied) return { status: "failed", ...applied };
   if ("conflictedFiles" in applied) return { status: "conflict", ...applied };
   if ("linkedFiles" in applied) return { status: "linked", ...applied };
   return {
@@ -103,9 +107,10 @@ export async function applyCheckpoint(
  *  apply did, from `sourceHash` through a scratch index: paths it removed,
  *  paths it wrote (content equals the target blob), paths it left empty (a
  *  failed smudge filter) and paths it created (content equals the target
- *  blob). A path still holding other content is left alone: `apply --check`
- *  accepts drift outside the hunks, and overwriting it would destroy that
- *  edit; a file created at an added path after `apply --check` makes apply
+ *  blob). `changes` leaves out the files the user had edited, which
+ *  `sourceHash` does not hold (see `restoreEditedFiles`). A path still holding
+ *  other content is left alone: overwriting it would destroy an edit saved
+ *  since; a file created at an added path after `apply --check` makes apply
  *  fail before writing anything, and deleting it would destroy that file.
  *  The hash and the checkout run with apply's `config`, so they convert
  *  exactly as apply did (clean filters, CRLF under `core.autocrlf` for
@@ -177,6 +182,80 @@ async function rollbackPartialApply(
     stdin: restore.map((path) => `${path}\0`).join(""),
     timeoutMs,
   });
+}
+
+/** Copies each file of `changes` that holds edits of the user's own on top of
+ *  `sourceHash` to its path under `directory`, and returns those paths: a
+ *  failed `git apply` can leave them deleted, and no snapshot has the edits.
+ *  Only a file modified in place can be edited and still pass `apply --check`.
+ *  `exact`: see `exactRestorePaths`; null copies every modified file. Throws
+ *  when a copy fails. */
+async function copyEditedFiles(
+  worktree: string,
+  changes: readonly TreeChange[],
+  exact: readonly string[] | null,
+  directory: string,
+): Promise<string[]> {
+  const unedited = new Set(exact);
+  const edited: string[] = [];
+  for (const { sourceMode, targetMode, path } of changes) {
+    if (!sourceMode.startsWith("100") || !targetMode.startsWith("100")) continue;
+    if (unedited.has(path)) continue;
+    const copy = join(directory, path);
+    await mkdir(dirname(copy), { recursive: true, mode: 0o700 });
+    try {
+      await copyFile(join(worktree, path), copy, constants.COPYFILE_EXCL);
+      edited.push(path);
+    } catch (error) {
+      // Deleted since the check, so apply stops at its own; or a name that is
+      // not UTF-8, which only git can open.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return edited;
+}
+
+/** Puts the `edited` files back as their copies under `directory` hold them
+ *  after a failed `git apply`. A missing or empty one is copied back. One
+ *  apply wrote holds the target's hunks among the user's edits: the reverse
+ *  patch takes them out, and refuses a file the user saved over instead.
+ *  Returns false when a file still differs from its copy. */
+async function restoreEditedFiles(
+  git: GitRunner,
+  worktree: string,
+  edited: readonly string[],
+  directory: string,
+  patchPath: string,
+  applyArgs: readonly string[],
+): Promise<boolean> {
+  // Line endings aside: git writes the ones the attributes ask for.
+  const text = async (path: string) => (await readFile(path, "latin1")).replaceAll("\r\n", "\n");
+  let restored = true;
+  for (const path of edited) {
+    const file = join(worktree, path);
+    const copy = join(directory, path);
+    const isBack = async () => {
+      const present = await lstat(file).catch(() => null);
+      if (present && !present.isFile()) return false;
+      if (present && present.size > 0) return (await text(file)) === (await text(copy));
+      // Apply also removes a folder its deletions emptied.
+      await mkdir(dirname(file), { recursive: true });
+      await withRetry(() => copyFile(copy, file), HELD_OPEN_RETRY, heldOpen);
+      return true;
+    };
+    try {
+      if (await isBack()) continue;
+      const include = `--include=${path.replace(/[\\*?[]/g, "\\$&")}`;
+      await invoke(git, [...applyArgs, "-R", include, patchPath], {
+        timeoutMs: RESTORE_TIMEOUT_MS,
+      });
+      if (await isBack()) continue;
+    } catch (error) {
+      debugLog({ event: "restore-edited-file-failed", path, error: String(error) });
+    }
+    restored = false;
+  }
+  return restored;
 }
 
 /** Paths of `expected` whose worktree file, hashed under `config` and the
@@ -294,8 +373,8 @@ async function applyPatch(
   | { restoredFiles: string[] }
   | { conflictedFiles: string[] }
   | { linkedFiles: string[] }
+  | { interrupted: true; savedEdits?: string }
   | "failed"
-  | "interrupted"
 > {
   let tempDirectory: string | null = null;
   try {
@@ -492,9 +571,8 @@ async function applyPatch(
     // edit landing between the hash and the checkout is overwritten.
     // ponytail: a drifted file keeps the source's conversion; re-convert the
     // merged blob (`apply --cached` on a scratch index) if that ever matters.
-    const reconvert = restoredFiles.some((path) => ATTRIBUTES_FILE.test(path))
-      ? await exactRestorePaths(git, changes, config)
-      : [];
+    const exact = await exactRestorePaths(git, changes, config);
+    const reconvert = restoredFiles.some((path) => ATTRIBUTES_FILE.test(path)) ? exact : [];
     if (!reconvert) return "failed";
     const targetEnv: Record<string, string> = {
       GIT_INDEX_FILE: join(tempDirectory, "target-index"),
@@ -504,6 +582,22 @@ async function applyPatch(
       const seeded = await invoke(git, ["read-tree", effectiveTarget], { env: targetEnv });
       if (seeded.error || seeded.code !== 0) return "failed";
     }
+    const editsDirectory = join(tempDirectory, "edits");
+    const edited = await copyEditedFiles(worktree, changes, exact, editsDirectory);
+    // The manual steps an interrupted restore is reported with put every file
+    // at the source, so the copies outlive it: moved to a name the startup
+    // sweep leaves alone or, failing that, left where they are.
+    const interrupted = async (): Promise<{ interrupted: true; savedEdits?: string }> => {
+      if (edited.length === 0) return { interrupted: true };
+      const kept = join(tmpdir(), `omp-undo-redo-edits-${randomUUID()}`);
+      try {
+        await renameWithRetry(editsDirectory, kept);
+        return { interrupted: true, savedEdits: kept };
+      } catch {
+        tempDirectory = null;
+        return { interrupted: true, savedEdits: editsDirectory };
+      }
+    };
     const applyArgs = [...config, "apply", "--whitespace=nowarn", "--no-ignore-whitespace"];
     let applied = await invoke(git, [...applyArgs, patchPath], restore);
     // Never spawned, so nothing was written: no rollback (see below).
@@ -569,19 +663,29 @@ async function applyPatch(
         stdin: reconvert.map((path) => `${path}\0`).join(""),
         ...restore,
       });
-      return !checkout.error && checkout.code === 0 ? { restoredFiles } : "interrupted";
+      return !checkout.error && checkout.code === 0 ? { restoredFiles } : await interrupted();
     }
-    await rollbackPartialApply(git, worktree, sourceHash, changes, tempDirectory, config).catch(
+    const editedPaths = new Set(edited);
+    const unedited = changes.filter((change) => !editedPaths.has(change.path));
+    await rollbackPartialApply(git, worktree, sourceHash, unedited, tempDirectory, config).catch(
       (error: unknown) => debugLog({ event: "restore-rollback-failed", error: String(error) }),
+    );
+    const editsBack = await restoreEditedFiles(
+      git,
+      worktree,
+      edited,
+      editsDirectory,
+      patchPath,
+      applyArgs,
     );
     // Where the check above passed again: the worktree is back at the source
     // (edits outside the hunks aside), so a retry is all the user needs.
     const back = await invoke(git, [...checkArgs, patchPath], checkOptions);
-    return !back.error && back.code === 0 ? "failed" : "interrupted";
+    return editsBack && !back.error && back.code === 0 ? "failed" : await interrupted();
   } catch (error) {
     debugLog({ event: "restore-failed", error: String(error) });
-    // Nothing from `git apply` on can throw (`invoke` returns its errors, the
-    // rollback is caught), so an exception here means nothing was written.
+    // Nothing from `git apply` on can throw (`invoke` returns its errors, both
+    // rollbacks are caught), so an exception here means nothing was written.
     return "failed";
   } finally {
     if (tempDirectory !== null) {
