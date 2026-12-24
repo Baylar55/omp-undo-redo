@@ -60,6 +60,24 @@ export async function removeStaleGitLocks(storeDir: string): Promise<void> {
   );
 }
 
+/** Deletes loose objects a power cut left empty. Even one no ref reaches fails
+ *  every prune and gc, so the store would never shrink again. Git gives an
+ *  object its name only once it is written: an empty one is never in flight.
+ *  shortcut: an object damaged but not empty still blocks the gc; delete what
+ *  `git fsck` names if that is ever seen. */
+async function removeEmptyObjects(storeDir: string): Promise<void> {
+  const objects = join(storeDir, "objects");
+  const names = await readdir(objects, { recursive: true }).catch(() => [] as string[]);
+  await Promise.all(
+    names.map(async (name) => {
+      if (!/^[0-9a-f]{2}[\\/](?:[0-9a-f]{38}|[0-9a-f]{62})$/.test(name)) return;
+      const object = join(objects, name);
+      const info = await stat(object).catch(() => null);
+      if (info?.size === 0) await rm(object, { force: true }).catch(() => undefined);
+    }),
+  );
+}
+
 /** Best-effort `git prune` + `git gc` over a snapshot store. Runs outside
  *  the handler deadline accounting (never awaited by a handler) so a slow
  *  gc can never hit the host's timeout. The prune drops unreferenced
@@ -88,6 +106,7 @@ async function runPrivateGc(
     // eviction sweep). GIT_DIR is set, so the repo operations work anywhere;
     // a Git store also needs the objects it borrows to walk its snapshots.
     const git = gitRunnerFactory(tmpdir(), storeEnv(repository));
+    await removeEmptyObjects(repository.storeDir);
     // Git mode: the prune and gc below would drop the store's copies of
     // objects the user's repository also holds.
     await pinStoreObjects(git, repository, PRIVATE_GC_TIMEOUT_MS);

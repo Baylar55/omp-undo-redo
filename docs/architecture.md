@@ -430,7 +430,8 @@ in a repository and its linked worktrees, shares the store, so another one may b
 Every full gc (the sweep's, and a Git-mode store's) is preceded by a standalone
 `git prune --expire=1.hour.ago`: gc prunes only after it repacks, so a store whose repack never
 finishes (killed at its 15-minute ceiling, or on Windows with the terminal) still has its expired
-snapshots and the stale `tmp_*` files of killed repacks deleted.
+snapshots and the stale `tmp_*` files of killed repacks deleted. Before both, loose objects a power
+cut left empty are deleted: a single one fails every prune and gc.
 
 Every one of these runs through `GcQueue`, which holds the store's lock
 (`<store>/objects/info/omp-undo-redo-maintenance.lock`, `store/maintenance/lock.ts`) from the first

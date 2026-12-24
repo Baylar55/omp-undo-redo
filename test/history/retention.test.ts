@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import type { GitRepository, GitRunner } from "../../src/types.js";
 import { historyPath, tombstonePath } from "../../src/history/layout.js";
 import { expireGitSessionHistories, readRetentionDays } from "../../src/history/retention.js";
 import { localRuntimeScope } from "../../src/store/host-identity.js";
+import { GcQueue } from "../../src/store/maintenance/gc.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -514,7 +515,7 @@ describe("expireGitSessionHistories", () => {
       const dummyGit: GitRunner = async (args, options) => {
         if (args[0] === "for-each-ref") {
           return {
-            stdout: `refs/omp-undo-redo/history/${hash}/chk1/before\0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\0${Math.floor(threeDaysAgo / 1000)} +0000\n`,
+            stdout: `refs/omp-undo-redo/history/${hash}/chk1/before\0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\n`,
             stderr: "",
             code: 0,
           };
@@ -869,17 +870,73 @@ describe("expireGitSessionHistories", () => {
       };
       const deleted: string[] = [];
       const run =
-        (refs: string[]): GitRunner =>
+        (refs: { entry: string; seconds?: number }[]): GitRunner =>
         async (args, options) => {
-          if (args[0] === "for-each-ref") return { stdout: refs.join("\n"), stderr: "", code: 0 };
+          if (args[0] === "for-each-ref") {
+            return { stdout: refs.map(({ entry }) => `${entry}\n`).join(""), stderr: "", code: 0 };
+          }
+          if (args[0] === "rev-list") {
+            const asked = options?.stdin?.split("\n") ?? [];
+            const dated = refs
+              .map(({ entry, seconds }) => ({ seconds, hash: entry.split("\0")[1] }))
+              .filter(({ seconds, hash }) => seconds !== undefined && asked.includes(hash))
+              .map(({ seconds, hash }) => `${seconds} ${hash}\n`);
+            return { stdout: dated.join(""), stderr: "", code: 0 };
+          }
           if (args[0] === "update-ref") deleted.push(options?.stdin ?? "");
           return { stdout: "", stderr: "", code: 0 };
         };
       return { repository, deleted, run };
     }
 
-    const line = (hash: string, ageDays: number) =>
-      `refs/omp-undo-redo/history/${hash}/c1/before\0${OLD}\0${Math.floor(Date.now() / 1000 - ageDays * day)} +0000`;
+    const secondsAgo = (ageDays: number) => Math.floor(Date.now() / 1000 - ageDays * day);
+    /** One object id per age, so a commit has one date. */
+    const objectId = (ageDays: number) => `${ageDays}`.padStart(40, "a");
+    const line = (hash: string, ageDays: number) => ({
+      entry: `refs/omp-undo-redo/history/${hash}/c1/before\0${objectId(ageDays)}`,
+      seconds: secondsAgo(ageDays),
+    });
+
+    /** A real bare store. `seed` gives `name`'s session one ref to a commit
+     *  dated `ageDays` ago; its ref file gets the same age. */
+    async function realStore(prefix: string) {
+      const { repository } = await setup(prefix);
+      const { storeDir } = repository;
+      execFileSync("git", ["init", "--bare", "-q", storeDir]);
+      const git = createGitRunner(storeDir, { env: { GIT_DIR: storeDir } });
+      const tree = (await git(["mktree"], { stdin: "" })).stdout.trim();
+      const seed = async (name: string, ageDays: number, side = "before") => {
+        const hash = sessionHash(name);
+        const ref = `refs/omp-undo-redo/history/${hash}/c1/${side}`;
+        const date = `${secondsAgo(ageDays)} +0000`;
+        const identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        const commit = execFileSync("git", [...identity, "commit-tree", tree, "-m", name + side], {
+          env: {
+            ...process.env,
+            GIT_DIR: storeDir,
+            GIT_COMMITTER_DATE: date,
+            GIT_AUTHOR_DATE: date,
+          },
+        })
+          .toString()
+          .trim();
+        await git(["update-ref", ref, commit]);
+        await utimes(join(storeDir, ref), secondsAgo(ageDays), secondsAgo(ageDays));
+        return { hash, commit, refFile: join(storeDir, ref) };
+      };
+      const breakCommit = async (commit: string, damage: string) => {
+        const object = join(storeDir, "objects", commit.slice(0, 2), commit.slice(2));
+        await rm(object);
+        if (damage === "empty") await writeFile(object, "");
+      };
+      const sessionsLeft = async () =>
+        (await git(["for-each-ref", "--format=%(refname)"])).stdout
+          .split("\n")
+          .filter(Boolean)
+          .map((ref) => ref.split("/")[3])
+          .sort();
+      return { repository, git, seed, breakCommit, sessionsLeft };
+    }
 
     it("deletes refs whose newest commit is past retention, even with no history directory", async () => {
       const { repository, deleted, run } = await setup("orphan-old-");
@@ -892,7 +949,7 @@ describe("expireGitSessionHistories", () => {
       );
       expect(removed).toBe(1);
       expect(deleted.join("")).toContain(
-        `delete refs/omp-undo-redo/history/${hash}/c1/before ${OLD}`,
+        `delete refs/omp-undo-redo/history/${hash}/c1/before ${objectId(40)}`,
       );
     });
 
@@ -910,7 +967,7 @@ describe("expireGitSessionHistories", () => {
         run([
           line(recent, 40),
           line(recent, 1),
-          `refs/omp-undo-redo/history/${undated}/c1/before\0${OLD}\0`,
+          { entry: `refs/omp-undo-redo/history/${undated}/c1/before\0${OLD}` },
           line(beating, 40),
           line(active, 40),
         ]),
@@ -936,16 +993,15 @@ describe("expireGitSessionHistories", () => {
       const { repository, deleted, run } = await setup("orphan-malformed-");
       const hash = sessionHash("malformed");
       const prefix = `refs/omp-undo-redo/history/${hash}/c2/before`;
-      const date = `${Math.floor(Date.now() / 1000 - 40 * day)} +0000`;
       for (const bad of [
         `${prefix}`, // no object name field
-        `${prefix}\0\0${date}`, // empty object name
-        `${prefix}\0not-a-hash\0${date}`,
-        `${prefix}\0${OLD}\0${date}\0extra`,
+        `${prefix}\0`, // empty object name
+        `${prefix}\0not-a-hash`,
+        `${prefix}\0${OLD}\0extra`,
       ]) {
         const removed = await expireGitSessionHistories(
           repository,
-          run([line(hash, 40), bad]),
+          run([line(hash, 40), { entry: bad, seconds: secondsAgo(40) }]),
           30,
           new Set(),
         );
@@ -955,59 +1011,75 @@ describe("expireGitSessionHistories", () => {
     });
 
     it("works against real git: old snapshot commit swept, fresh one kept", async () => {
-      const gitDir = await temporaryDirectory("orphan-real-");
-      const repository: GitRepository = {
-        worktree: gitDir,
-        gitDir,
-        commonDir: gitDir,
-        storeDir: gitDir,
-      };
-      execFileSync("git", ["init", "--bare", "-q", gitDir]);
-      const git = createGitRunner(gitDir, { env: { GIT_DIR: gitDir } });
-      const commit = async (message: string, ageDays: number) => {
-        const date = `${Math.floor(Date.now() / 1000 - ageDays * day)} +0000`;
-        return execFileSync(
-          "git",
-          [
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit-tree",
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-            "-m",
-            message,
-          ],
-          {
-            env: {
-              ...process.env,
-              GIT_DIR: gitDir,
-              GIT_COMMITTER_DATE: date,
-              GIT_AUTHOR_DATE: date,
-            },
-          },
-        )
-          .toString()
-          .trim();
-      };
-      const stale = sessionHash("real-stale");
-      const fresh = sessionHash("real-fresh");
-      await git([
-        "update-ref",
-        `refs/omp-undo-redo/history/${stale}/c1/before`,
-        await commit("s", 40),
-      ]);
-      await git([
-        "update-ref",
-        `refs/omp-undo-redo/history/${fresh}/c1/before`,
-        await commit("f", 1),
-      ]);
+      const { repository, git, seed, sessionsLeft } = await realStore("orphan-real-");
+      // The commit date decides, not the ref file's age.
+      await utimes((await seed("real-stale", 40)).refFile, new Date(), new Date());
+      const fresh = await seed("real-fresh", 1);
 
       expect(await expireGitSessionHistories(repository, git, 30, new Set())).toBe(1);
-      const left = (await git(["for-each-ref", "--format=%(refname)"])).stdout;
-      expect(left).not.toContain(stale);
-      expect(left).toContain(fresh);
+      expect(await sessionsLeft()).toEqual([fresh.hash]);
     });
+
+    it.each(["missing", "empty"])(
+      "real git: a %s commit neither blocks other sessions' expiry nor pins its own",
+      async (damage) => {
+        const { repository, git, seed, breakCommit, sessionsLeft } = await realStore(
+          `damaged-${damage}-`,
+        );
+        const historyDir = join(repository.storeDir, "omp-undo-redo", "history");
+        await mkdir(historyDir, { recursive: true });
+        const withJson = async (session: { hash: string }, ageDays: number) => {
+          const lastAccessedAt = new Date(Date.now() - ageDays * day * 1000).toISOString();
+          await writeFile(
+            join(historyDir, `${session.hash}.json`),
+            JSON.stringify({ lastAccessedAt }),
+          );
+        };
+        await withJson(await seed("healthy-stale", 40), 40);
+        await seed("healthy-stale-orphan", 40);
+        const kept = [await seed("healthy-fresh", 1), await seed("healthy-fresh-orphan", 1)];
+        await withJson(kept[0], 1);
+        const damagedStale = await seed("damaged-stale", 40);
+        await withJson(damagedStale, 40);
+        const damagedFresh = await seed("damaged-fresh", 1);
+        await withJson(damagedFresh, 1);
+        const damagedStaleOrphan = await seed("damaged-stale-orphan", 40);
+        // May be a first save still in flight: its age is its ref file's.
+        const damagedFreshOrphan = await seed("damaged-fresh-orphan", 1);
+        kept.push(damagedFresh, damagedFreshOrphan);
+        for (const session of [damagedStale, damagedFresh, damagedStaleOrphan, damagedFreshOrphan])
+          await breakCommit(session.commit, damage);
+
+        expect(await expireGitSessionHistories(repository, git, 30, new Set())).toBe(4);
+        expect(await sessionsLeft()).toEqual(kept.map(({ hash }) => hash).sort());
+      },
+    );
+
+    it.each(["missing", "empty"])(
+      "real git: the gc frees expired snapshots once a %s commit's session is gone",
+      async (damage) => {
+        const { repository, git, seed, breakCommit } = await realStore(`damaged-gc-${damage}-`);
+        const stale = await seed("gc-stale", 40);
+        const live = await seed("gc-live", 1);
+        const healthySide = await seed("gc-damaged", 40);
+        await breakCommit((await seed("gc-damaged", 40, "after")).commit, damage);
+        // Past the gc's one-hour prune window.
+        const objects = join(repository.storeDir, "objects");
+        const old = new Date(Date.now() - 40 * day * 1000);
+        for (const name of await readdir(objects, { recursive: true }))
+          await utimes(join(objects, name), old, old);
+
+        // An earlier sweep's gc: it fails on the damaged ref, but packs the others.
+        const gcQueue = new GcQueue((cwd, env) => createGitRunner(cwd, { env }));
+        await gcQueue.schedule(repository);
+        await expect(stat(healthySide.refFile)).rejects.toMatchObject({ code: "ENOENT" });
+
+        expect(await expireGitSessionHistories(repository, git, 30, new Set())).toBe(2);
+        await gcQueue.schedule(repository);
+        expect((await git(["cat-file", "-e", stale.commit])).code).not.toBe(0);
+        expect((await git(["cat-file", "-e", live.commit])).code).toBe(0);
+      },
+    );
   });
 });
 

@@ -35,6 +35,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - A long-running OMP process stopped expiring snapshots after its first minutes; it now repeats the sweep every 12 hours, or more often when the retention is shorter than two days.
 - A clock that had run ahead kept a session's snapshots past the promised retention.
 - A lock file left by a killed Git, or by the extension's own 1-second cleanup timeout, could keep a session's snapshots past the promised retention.
+- One damaged snapshot, for example after a power cut, stopped every snapshot in its store from expiring and the store from shrinking.
 - Windows: a briefly locked file could leave a crashed turn's snapshots in the store.
 - An older version could overwrite history written by a newer one; from this release on, history in a newer format is left untouched.
 - A tampered history file could change other sessions' snapshots.
