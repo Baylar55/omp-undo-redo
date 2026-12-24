@@ -368,6 +368,20 @@ only draws a warning and exit 0, and its index entries are dropped or left stale
 records it as an unreadable directory marker, and restores pin the folder and every path under it
 the same way, in both directions, and report it as not restored.
 
+In a sparse checkout (Git 2.34+), snapshots also cover what is on disk outside it. The files it
+leaves out keep their `HEAD` entry, marked skip-worktree in the temporary index so that
+`git add --sparse` does not take them for deleted. A file is one of those when it is missing from
+disk and the user's own index has that mark on it. The marks hold for one set of patterns: when they
+change, the next snapshot starts a new index (`sparseCheckout`, `markAbsentEntries` in
+`snapshot/tree.ts`).
+
+In a partial clone with a sparse checkout, snapshots name the files outside it without holding them:
+git would download each one the moment it looked for it. So there `write-tree` runs with
+`--missing-ok`, `read-tree` runs inside the store, which has no remote to fetch from, and the store's
+gc counts the missing files as promised by a remote (`isPartialClone` in `store/git-store.ts`).
+Because `--missing-ok` also hides a file the store's gc has deleted, a reused index is checked for
+those separately.
+
 A nested repository is recorded as a gitlink, or a marker when it has no commit, never its files.
 Restores pin every path under one that either snapshot saw, so a turn that adds or removes its
 `.git` cannot make undo delete its files. For files moved out of one, the before-snapshot keeps in

@@ -73,6 +73,7 @@ export async function prepareBeforeTurn(
       git,
       priorLease,
       "omp-undo-redo: before turn",
+      repository.gitDir,
       ownedPaths,
     );
     if ("hash" in reused) {
@@ -166,6 +167,7 @@ export async function finishAfterTurn(
       git,
       lease,
       "omp-undo-redo: after turn",
+      before.repository.gitDir,
       ownedPaths,
       findMovedOut,
     );

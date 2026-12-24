@@ -168,6 +168,9 @@ export interface SnapshotIndexLease {
    *  the whole index. */
   prunedTree?: string;
   prunedRules?: string;
+  /** The user's sparse checkout patterns when this index was seeded, undefined
+   *  without one: its entries absent from disk are marked for these patterns. */
+  sparsePatterns?: string;
 }
 
 export interface GitCheckpoint {

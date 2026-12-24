@@ -41,6 +41,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - A tampered history file could change other sessions' snapshots.
 - Custom `gitRunnerFactory`: a failed restore was not rolled back when the runner had no `cwd`.
 - A failed `/undo` or `/redo` could lose your own later edits to the turn's files; they are now put back, and if that is not possible the message names a folder with copies.
+- In a partial clone with a sparse checkout, the first snapshot downloaded every file outside the checkout into the snapshot store, and offline `/undo` could not restore files.
+- In a sparse checkout, one new file outside the checked-out folders turned file undo off for the turn, and `/undo` left a turn's edits to tracked files there in place, yet reported success.
 
 ### Removed
 

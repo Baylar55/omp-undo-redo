@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { GitRepository, GitRunner } from "../types.js";
 import { invoke } from "../infra/git-runner.js";
-import { borrowsObjects, snapshotRunnerEnv } from "./git-store.js";
+import {
+  borrowsObjects,
+  isPartialClone,
+  missingObjects,
+  snapshotRunnerEnv,
+  storeEnv,
+} from "./git-store.js";
 
 /** Copies into a Git-mode store every object of a snapshot that the store
  *  only borrows and the user's HEAD does not reach: content of a reset or
@@ -77,17 +83,20 @@ export async function pinBorrowedObjects(
   );
   const unknown = [...candidates].filter((_, index) => !loose[index]);
   if (unknown.length === 0) return true;
-  // Only the store's own objects are visible: it is the repository, so a
-  // partial clone's promisor remote cannot lazily fetch the "missing" ones.
-  const local = await invoke(git, ["cat-file", "--batch-check=%(objectname)"], {
-    env: { GIT_DIR: repository.storeDir, GIT_ALTERNATE_OBJECT_DIRECTORIES: "" },
-    stdin: `${unknown.join("\n")}\n`,
+  // Only the store's own objects are visible.
+  let borrowed = await missingObjects(git, unknown, {
+    GIT_DIR: repository.storeDir,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: "",
   });
-  if (local.code !== 0) return false;
-  const borrowed = local.stdout
-    .split("\n")
-    .filter((line) => line.endsWith(" missing"))
-    .map((line) => line.slice(0, line.indexOf(" ")));
+  if (borrowed && borrowed.length > 0 && changed.code !== 0 && (await isPartialClone(git))) {
+    // The index of an orphan branch also lists the files outside a sparse
+    // checkout. Never downloaded, they are in no snapshot of an unborn HEAD,
+    // and packing them would fetch them.
+    const missing = await missingObjects(git, borrowed, storeEnv(repository));
+    const absent = new Set(missing);
+    borrowed = missing && borrowed.filter((id) => !absent.has(id));
+  }
+  if (!borrowed) return false;
   if (borrowed.length === 0) return true;
   const packed = await invoke(git, ["pack-objects", "-q", join(objects, "pack", "pack")], {
     env,

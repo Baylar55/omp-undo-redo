@@ -2,7 +2,7 @@ import { readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../../types.js";
-import { borrowsObjects, storeEnv } from "../git-store.js";
+import { borrowsObjects, isPartialClone, storeEnv } from "../git-store.js";
 import { gcPendingPath } from "../refs.js";
 import { storeHasRefs } from "../setup.js";
 import { pinStoreObjects } from "../pinning.js";
@@ -22,6 +22,16 @@ const PRIVATE_GC_TIMEOUT_MS = 15 * 60 * 1000;
  *  cannot see other processes. Expired objects are days old, so an hour
  *  loses nothing. */
 const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
+
+/** `-c` args for the gc of a partial clone's store, whose snapshots name files
+ *  the clone never downloaded (`writeTree`). Git repacks past those only when
+ *  a remote promises them, and 2.36 to 2.38 not while writing a bitmap. */
+const PARTIAL_CLONE_GC = [
+  "-c",
+  "remote.omp-undo-redo.promisor=true",
+  "-c",
+  "repack.writeBitmaps=false",
+];
 
 /** Fixed-name files whose leftovers fail later git commands in a store:
  *  `packed-refs.lock` every ref deletion, `packed-refs.new` that of packed
@@ -120,9 +130,13 @@ async function runPrivateGc(
     });
     // gc would rerun the same prune and fail the same way.
     if (pruned.error) return;
-    const gc = await git(["gc", `--prune=${PRIVATE_SWEEP_PRUNE}`], {
-      timeoutMs: PRIVATE_GC_TIMEOUT_MS,
-    });
+    const partial =
+      borrowsObjects(repository) &&
+      (await isPartialClone(gitRunnerFactory(tmpdir(), { GIT_DIR: repository.commonDir })));
+    const gc = await git(
+      [...(partial ? PARTIAL_CLONE_GC : []), "gc", `--prune=${PRIVATE_SWEEP_PRUNE}`],
+      { timeoutMs: PRIVATE_GC_TIMEOUT_MS, env: { GIT_NO_LAZY_FETCH: "1" } },
+    );
     if (gc.code === 0 && !gc.error) await rm(claim, { force: true });
   } catch {
     // Best-effort: a failed gc leaves more work for the next trigger.

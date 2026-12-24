@@ -3,11 +3,20 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { GitRunner, SnapshotIndexLease } from "../types.js";
 import { invoke } from "../infra/git-runner.js";
+import {
+  inStore,
+  isPartialClone,
+  missingObjects,
+  readTree,
+  writeTree,
+} from "../store/git-store.js";
 import { autocrlfSetting, excludeRules, snapshotMessage } from "./markers.js";
 import type { OutsideSnapshot } from "./markers.js";
+import { treeChanges } from "./restore-scope.js";
 
 const GIT_AUTHOR = ["-c", "user.name=omp-undo-redo", "-c", "user.email=omp-undo-redo@local"];
 
@@ -105,8 +114,8 @@ async function seedSnapshotIndex(
     if (gitDir && (await seedFromUserIndex(git, env, gitDir, hash))) {
       return { status: "seeded", headTree: hash };
     }
-    const seeded = await invoke(git, ["read-tree", hash], { env });
-    return seeded.code === 0 ? { status: "seeded", headTree: hash } : { status: "failed" };
+    const seeded = await readTree(git, hash, env);
+    return seeded ? { status: "seeded", headTree: hash } : { status: "failed" };
   }
   if (headTree.error) return { status: "failed" };
 
@@ -121,6 +130,95 @@ async function seedSnapshotIndex(
 
   const empty = await invoke(git, ["read-tree", "--empty"], { env });
   return empty.code === 0 ? { status: "empty" } : { status: "failed" };
+}
+
+/** `patterns`: a reused index holds the marks of `markAbsentEntries`, which are
+ *  good for these only. `marksFollowDisk`: git takes the skip-worktree mark off
+ *  a file that is back on disk (from 2.36). */
+interface SparseCheckout {
+  patterns: string;
+  marksFollowDisk: boolean;
+}
+
+/** The user's sparse checkout. Undefined when it is off, and before Git 2.34,
+ *  whose `add` ignores it. Throws when it cannot tell: two snapshots of a turn
+ *  that disagree would undo files the turn never touched. */
+async function sparseCheckout(
+  git: GitRunner,
+  gitDir?: string,
+): Promise<SparseCheckout | undefined> {
+  if (!gitDir) return undefined;
+  // Stays behind once the sparse checkout is turned off, hence the setting too.
+  const patterns = await readFile(join(gitDir, "info", "sparse-checkout"), "latin1").catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    },
+  );
+  if (patterns === undefined) return undefined;
+  const [enabled, version] = await Promise.all([
+    invoke(git, ["config", "--get", "--bool", "core.sparseCheckout"]),
+    invoke(git, ["version"]),
+  ]);
+  const release = /(\d+)\.(\d+)/.exec(version.stdout);
+  if (enabled.error || !release) throw new Error("cannot read the sparse checkout");
+  const minor = Number(release[1]) > 2 ? Infinity : Number(release[2]);
+  if (minor < 34 || enabled.stdout.trim() !== "true") return undefined;
+  return { patterns, marksFollowDisk: minor >= 36 };
+}
+
+/** Marks as skip-worktree the entries of `env`'s index, just read from `tree`,
+ *  that the sparse checkout keeps off disk: `add` then leaves them alone, reads
+ *  their ignore rules from the index, and (given `marksFollowDisk`) still
+ *  records one that appears on disk. The user's own index has the same mark on
+ *  them. Without `marksFollowDisk` it can also be on files that are on disk, so
+ *  every entry is looked up there, which takes seconds in a huge repository:
+ *  the missing ones count, except those that index lacks or has unmarked, which
+ *  the user deleted. */
+async function markAbsentEntries(
+  git: GitRunner,
+  env: Record<string, string>,
+  tree: string,
+  marksFollowDisk: boolean,
+): Promise<boolean> {
+  const missing = ["ls-files", "-z", "--deleted", "--", WORKTREE_PATHSPEC];
+  const staged = ["diff-index", "--cached", "--no-renames", "--name-only", "-z"];
+  const exceptions = await Promise.all(
+    marksFollowDisk
+      ? // Not in `tree`: git refuses the whole batch over a path it lacks.
+        [invoke(git, [...staged, "--diff-filter=A", tree, "--"])]
+      : [invoke(git, [...staged, "--diff-filter=D", tree, "--"]), invoke(git, missing)],
+  );
+  if (exceptions.some(({ code }) => code !== 0)) return false;
+  const unmarked = new Set(exceptions.flatMap(({ stdout }) => stdout.split("\0")));
+  // As many paths as the sparse checkout leaves out, so piped, never held whole.
+  const input = new PassThrough();
+  const marking = invoke(git, ["update-index", "-z", "--skip-worktree", "--stdin"], { env, input });
+  let partial = "";
+  const feed = (chunk: string) => {
+    let paths = (partial + chunk).split("\0");
+    partial = paths.pop()!;
+    // `-t` lines: "<tag> <path>", tag "S" for skip-worktree.
+    if (marksFollowDisk) {
+      paths = paths.filter((line) => line.startsWith("S ")).map((line) => line.slice(2));
+    }
+    // A name that is not UTF-8 decodes to U+FFFD, and git refuses the whole
+    // batch over it. Unmarked, the file is left out of every snapshot.
+    const absent = paths.filter((path) => path && !unmarked.has(path) && !path.includes("\uFFFD"));
+    if (absent.length > 0) input.write(`${absent.join("\0")}\0`);
+  };
+  // The setting tells git to keep the marks of files on disk.
+  const marked = ["-c", "sparse.expectFilesOutsideOfPatterns=false", "ls-files", "-z", "-t"];
+  const listed = marksFollowDisk
+    ? await invoke(git, [...marked, "--", WORKTREE_PATHSPEC], { onStdout: feed })
+    : await invoke(git, missing, { env, onStdout: feed });
+  // A runner that ignores `onStdout` buffers instead; the NUL flushes the last path.
+  feed(`${listed.stdout}\0`);
+  input.end();
+  if ((await marking).code !== 0 || listed.code !== 0) return false;
+  // Marking makes git forget that the index holds `tree`: `write-tree` would
+  // look up every file again. Reading it once more keeps the marks.
+  return (await invoke(git, ["read-tree", "--reset", tree], { env })).code === 0;
 }
 
 /** Lists the files of the tree just written that the turn moved out of a
@@ -341,11 +439,15 @@ async function pruneIgnoredEntries(
  *  worktree (`ownedPathsInWorktree`), left out of the snapshot; entries the
  *  index already holds for them (a HEAD that tracks them) are dropped, since
  *  `add -A` leaves excluded paths as they are. Literal: such a path may hold
- *  glob characters. */
+ *  glob characters. `sparse`: also add what is on disk outside the sparse
+ *  checkout. Git otherwise skips changed files there without a word and exits
+ *  1 on new ones. Needs `markAbsentEntries`, or every file missing there would
+ *  count as deleted. */
 async function addWorktree(
   git: GitRunner,
   env: Record<string, string>,
   ownedPaths: readonly string[],
+  sparse: boolean,
 ): Promise<OutsideSnapshot | null> {
   if (ownedPaths.length > 0) {
     const stored = await invoke(
@@ -374,6 +476,7 @@ async function addWorktree(
       "core.safecrlf=false",
       "add",
       "-A",
+      ...(sparse ? ["--sparse"] : []),
       "--ignore-errors",
       "--",
       WORKTREE_PATHSPEC,
@@ -452,16 +555,19 @@ export async function createSnapshotCommit(
     const seeded = await seedSnapshotIndex(git, env, gitDir);
     if (seeded.status === "invalid_head") return { reason: "invalid_head" };
     if (seeded.status === "failed") return { reason: "snapshot_failed" };
+    const sparse = await sparseCheckout(git, gitDir);
+    if (sparse && seeded.status === "seeded") {
+      if (!(await markAbsentEntries(git, env, seeded.headTree, sparse.marksFollowDisk)))
+        return { reason: "snapshot_failed" };
+    }
     const addEnv: Record<string, string> = { ...env };
     if (git.env?.GIT_DIR && git.cwd) addEnv.GIT_WORK_TREE = git.cwd;
     const [outside, rules] = await Promise.all([
-      addWorktree(git, addEnv, ownedPaths),
+      addWorktree(git, addEnv, ownedPaths, sparse !== undefined),
       excludeRules(git, addEnv),
     ]);
     if (!outside) return { reason: "snapshot_failed" };
-    const tree = await invoke(git, ["write-tree"], { env });
-    if (tree.code !== 0) return { reason: "snapshot_failed" };
-    const treeHash = tree.stdout.trim();
+    const treeHash = await writeTree(git, env, seeded.status === "seeded");
     if (!treeHash) return { reason: "snapshot_failed" };
     const commit = await createCommitForTree(git, treeHash, message, outside, rules, findMovedOut);
     if (!("hash" in commit)) return commit;
@@ -474,6 +580,7 @@ export async function createSnapshotCommit(
             // before/after refs; if it is ever pruned, diff-index fails and the
             // lease is simply reseeded.
             { directory: tempDirectory, indexPath, baseTree: treeHash, unborn: true };
+      snapshotIndexLease.sparsePatterns = sparse?.patterns;
       tempDirectory = null;
       return { ...commit, snapshotIndexLease };
     }
@@ -511,16 +618,31 @@ function normalizationPaths(raw: Buffer): Buffer | null {
   return Buffer.concat(paths);
 }
 
+/** Whether every object `tree` holds and `baseTree` does not can be read. A
+ *  reused index can name a file the store's gc has deleted since, which
+ *  `write-tree` notices except when objects may be missing (`writeTree`). */
+async function changesPresent(git: GitRunner, baseTree: string, tree: string): Promise<boolean> {
+  const changes = await treeChanges(git, baseTree, tree);
+  if (!changes) return false;
+  const ids = changes
+    .filter(({ status, targetMode }) => status !== "D" && targetMode !== "160000")
+    .map(({ targetSha }) => targetSha);
+  return ids.length === 0 || (await missingObjects(git, ids, inStore(git)))?.length === 0;
+}
+
 export async function createSnapshotCommitFromLease(
   git: GitRunner,
   lease: SnapshotIndexLease,
   message: string,
+  gitDir?: string,
   ownedPaths: readonly string[] = [],
   findMovedOut?: FindMovedOut,
 ): Promise<SnapshotResult> {
   const normalizationPath = join(lease.directory, `normalize-${randomUUID()}.nul`);
   const env = { GIT_INDEX_FILE: lease.indexPath };
   try {
+    const sparse = await sparseCheckout(git, gitDir);
+    if (sparse?.patterns !== lease.sparsePatterns) return { reason: "snapshot_failed" };
     const differences = await invoke(
       git,
       [
@@ -545,6 +667,9 @@ export async function createSnapshotCommitFromLease(
       const reset = await invoke(
         git,
         [
+          // Else `reset` marks what it restores outside the sparse checkout as
+          // absent, and `add` would not see that it is deleted.
+          ...(sparse ? ["-c", "core.sparseCheckout=false"] : []),
           "--literal-pathspecs",
           "reset",
           "-q",
@@ -560,7 +685,7 @@ export async function createSnapshotCommitFromLease(
     const addEnv: Record<string, string> = { ...env };
     if (git.env?.GIT_DIR && git.cwd) addEnv.GIT_WORK_TREE = git.cwd;
     const [outside, rules] = await Promise.all([
-      addWorktree(git, addEnv, ownedPaths),
+      addWorktree(git, addEnv, ownedPaths, sparse !== undefined),
       excludeRules(git, addEnv),
     ]);
     if (!outside) return { reason: "snapshot_failed" };
@@ -569,12 +694,16 @@ export async function createSnapshotCommitFromLease(
     // tracks it (an unborn baseline tracks nothing).
     const pruned = await pruneIgnoredEntries(git, addEnv, lease, rules, ownedPaths);
     if (!pruned) return { reason: "snapshot_failed" };
-    const tree = await invoke(git, ["write-tree"], { env });
-    const treeHash = tree.stdout.trim();
-    if (tree.code !== 0 || !treeHash) return { reason: "snapshot_failed" };
+    const treeHash = await writeTree(git, env, !lease.unborn);
+    if (!treeHash) return { reason: "snapshot_failed" };
     if (lease.unborn) {
       lease.prunedTree = treeHash;
       lease.prunedRules = pruned.cleanUnder;
+    } else if (
+      (await isPartialClone(git)) &&
+      !(await changesPresent(git, lease.baseTree, treeHash))
+    ) {
+      return { reason: "snapshot_failed" };
     }
 
     if (!(await leaseBaselineCurrent(git, lease))) return { reason: "snapshot_failed" };

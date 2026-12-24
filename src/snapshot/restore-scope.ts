@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { GitRunner } from "../types.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
+import { readTree, writeTree } from "../store/git-store.js";
 import {
   AUTOCRLF_OFF_LINE,
   MOVED_OUT_FILE_LINE,
@@ -39,14 +40,26 @@ async function ignoredUnder(
   const rules = join(directory, `${label}-rules`);
   await mkdir(rules);
   const env = { GIT_INDEX_FILE: join(directory, `${label}-index`), GIT_WORK_TREE: rules };
-  if ((await invoke(git, ["read-tree", commit], { env })).code !== 0) return null;
+  if (!(await readTree(git, commit, env))) return null;
   // `icase`: case-insensitive file systems serve `.GITIGNORE` to git as `.gitignore`.
   const files = await invoke(git, ["ls-files", "-z", "--", ":(glob,icase)**/.gitignore"], { env });
   if (files.code !== 0) return null;
-  if (files.stdout) {
+  // Only the rules above a path apply to it. Writing the rest too would make a
+  // sparse partial clone download them one by one.
+  const folders = new Set([""]);
+  for (const path of paths) {
+    const folded = path.toLowerCase();
+    for (let end = folded.indexOf("/"); end !== -1; end = folded.indexOf("/", end + 1)) {
+      folders.add(folded.slice(0, end + 1));
+    }
+  }
+  const applying = files.stdout
+    .split("\0")
+    .filter((file) => file && folders.has(file.slice(0, -".gitignore".length).toLowerCase()));
+  if (applying.length > 0) {
     const written = await invoke(git, ["checkout-index", "-z", "--stdin"], {
       env,
-      stdin: files.stdout,
+      stdin: applying.map((file) => `${file}\0`).join(""),
     });
     if (written.code !== 0) return null;
   }
@@ -134,15 +147,13 @@ export async function pinnedTree(
 ): Promise<string | null> {
   if (pins.length === 0) return targetHash;
   const env = { GIT_INDEX_FILE: join(directory, "pin-index") };
-  if ((await invoke(git, ["read-tree", targetHash], { env })).code !== 0) return null;
+  if (!(await readTree(git, targetHash, env))) return null;
   const updated = await invoke(git, ["update-index", "-z", "--index-info"], {
     env,
     stdin: pins.join(""),
   });
   if (updated.code !== 0) return null;
-  const tree = await invoke(git, ["write-tree"], { env });
-  const treeHash = tree.stdout.trim();
-  return tree.code === 0 && treeHash ? treeHash : null;
+  return writeTree(git, env, true);
 }
 
 interface SnapshotsOutside extends OutsideSnapshot {
@@ -346,8 +357,7 @@ export async function misplacedHunkPaths(
   if (offsets.size === 0) return [];
 
   const sections = await patchSections(patchPath, new Set(offsets.keys()));
-  const seeded = await invoke(git, ["read-tree", sourceHash], { env: probeEnv });
-  if (seeded.error || seeded.code !== 0) return null;
+  if (!(await readTree(git, sourceHash, probeEnv))) return null;
   const misplaced: string[] = [];
   for (const [index, hunkOffsets] of offsets) {
     const section = sections.get(index);

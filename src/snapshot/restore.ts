@@ -7,6 +7,7 @@ import { withRetry } from "../infra/async.js";
 import { HELD_OPEN_RETRY, heldOpen, renameWithRetry } from "../infra/fs.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
+import { readTree } from "../store/git-store.js";
 import { autocrlfSetting, autocrlfOffConfig } from "./markers.js";
 import {
   pathsOutsideSnapshots,
@@ -176,7 +177,7 @@ async function rollbackPartialApply(
 
   const env: Record<string, string> = { GIT_INDEX_FILE: join(directory, "rollback-index") };
   if (git.env?.GIT_DIR) env.GIT_WORK_TREE = worktree;
-  if ((await invoke(git, ["read-tree", sourceHash], { env })).code !== 0) return;
+  if (!(await readTree(git, sourceHash, env))) return;
   await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
     env,
     stdin: restore.map((path) => `${path}\0`).join(""),
@@ -519,8 +520,7 @@ async function applyPatch(
       // warning per file. The extension's own directories are left out: their
       // files drift every turn, and an old snapshot holding them would always
       // read as a conflict.
-      const seeded = await invoke(git, ["read-tree", sourceHash], { env: probeEnv });
-      if (seeded.error || seeded.code !== 0) return "failed";
+      if (!(await readTree(git, sourceHash, probeEnv))) return "failed";
       const tracked = await invoke(
         git,
         [
@@ -579,8 +579,7 @@ async function applyPatch(
     };
     if (git.env?.GIT_DIR) targetEnv.GIT_WORK_TREE = worktree;
     if (reconvert.length > 0) {
-      const seeded = await invoke(git, ["read-tree", effectiveTarget], { env: targetEnv });
-      if (seeded.error || seeded.code !== 0) return "failed";
+      if (!(await readTree(git, effectiveTarget, targetEnv))) return "failed";
     }
     const editsDirectory = join(tempDirectory, "edits");
     const edited = await copyEditedFiles(worktree, changes, exact, editsDirectory);

@@ -9,6 +9,7 @@ import type {
 import { pathInside, runtimeRootDirectory, storeRootDirectory } from "../infra/paths.js";
 import { withRetry } from "../infra/async.js";
 import { HELD_OPEN_RETRY, heldOpen } from "../infra/fs.js";
+import { invoke } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
 import {
   privateRepositoryPath,
@@ -199,6 +200,80 @@ export function snapshotRunnerEnv(repository: GitRepository): Record<string, str
 export function boundStore(git: GitRunner): string | undefined {
   const objects = git.env?.GIT_OBJECT_DIRECTORY;
   return objects ? dirname(objects) : git.env?.GIT_DIR;
+}
+
+const partialClones = new WeakMap<GitRunner, Promise<boolean>>();
+
+/** Whether `git` runs in a partial clone, where a command downloads the
+ *  objects it finds missing: with a sparse checkout, every file outside it.
+ *  Git before 2.24 marked one only by `extensions.partialClone`. Memoized per
+ *  runner: every turn asks. */
+export function isPartialClone(git: GitRunner): Promise<boolean> {
+  let partial = partialClones.get(git);
+  if (!partial) {
+    const keys = "^(extensions\\.partialclone|remote\\..*\\.promisor)$";
+    partial = invoke(git, ["config", "--get-regexp", keys]).then((found) => {
+      if (found.error) partialClones.delete(git);
+      return found.code === 0;
+    });
+    partialClones.set(git, partial);
+  }
+  return partial;
+}
+
+/** Env that runs a command of `git` in its store, which has no remote: objects
+ *  a partial clone misses stay missing there instead of being fetched. */
+export function inStore(git: GitRunner): Record<string, string> {
+  const store = boundStore(git);
+  return store ? { GIT_DIR: store } : {};
+}
+
+/** Those of `ids` git cannot read under `env`, which must bind it to a store
+ *  (see `inStore`); null when git fails. */
+export async function missingObjects(
+  git: GitRunner,
+  ids: readonly string[],
+  env: Record<string, string>,
+): Promise<string[] | null> {
+  const found = await invoke(git, ["cat-file", "--batch-check=%(objectname)"], {
+    env,
+    stdin: `${ids.join("\n")}\n`,
+  });
+  if (found.code !== 0) return null;
+  return found.stdout
+    .split("\n")
+    .filter((line) => line.endsWith(" missing"))
+    .map((line) => line.slice(0, line.indexOf(" ")));
+}
+
+/** `read-tree` into `env`'s index; false on failure. Git before 2.39 looks up
+ *  every file of the tree, which in a partial clone downloads them all, so
+ *  there it runs in the store. That fails when a tree itself is missing
+ *  (`--filter=tree:0`): only then may the repository fetch. */
+export async function readTree(
+  git: GitRunner,
+  tree: string,
+  env: Record<string, string>,
+): Promise<boolean> {
+  const envs = (await isPartialClone(git)) ? [{ ...env, ...inStore(git) }, env] : [env];
+  for (const attempt of envs) {
+    const read = await invoke(git, ["read-tree", tree], { env: attempt });
+    if (read.code === 0 && !read.error) return true;
+  }
+  return false;
+}
+
+/** `write-tree` of `env`'s index; null on failure. In a partial clone it would
+ *  download every file outside a sparse checkout, so there `mayMiss` lets
+ *  objects be missing: only for an index whose entries come from a commit. */
+export async function writeTree(
+  git: GitRunner,
+  env: Record<string, string>,
+  mayMiss: boolean,
+): Promise<string | null> {
+  const missingOk = mayMiss && (await isPartialClone(git)) ? ["--missing-ok"] : [];
+  const tree = await invoke(git, ["write-tree", ...missingOk], { env });
+  return (tree.code === 0 && tree.stdout.trim()) || null;
 }
 
 /** Env for commands run inside the store: snapshot refs, and its `gc`,
