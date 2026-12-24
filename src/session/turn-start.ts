@@ -86,12 +86,13 @@ export async function beforeAgentStart(
 ): Promise<void> {
   if (services.flags.closing) return;
   if (!isMainSession(services, typed)) return;
-  // A message steered into the running loop: its edits belong to the turn
-  // already open, whose checkpoint must stay held until agent_end.
-  if (services.flags.run === "open" && services.flags.turnOpen) return;
-  services.flags.turnOpen = true;
   const sessionId = liveSessionId(services, typed);
   const state = stateOf(services, sessionId);
+  // A message steered into the running loop: its edits belong to the turn
+  // already open, whose checkpoint must stay held until agent_end. This
+  // session's turn: OMP ends a run a switch interrupts with no `agent_end`.
+  if (services.flags.run === "open" && state.turn?.open) return;
+  services.flags.toolBeforeTurn = false;
   const turnStartLeaf = typed.sessionManager.getLeafId();
   // Started again with no run in between (an `agent_end` would have claimed
   // it): OMP repeats this event for one prompt when its base system prompt
@@ -161,15 +162,42 @@ export async function beforeAgentStart(
   await timedOutAfter(turn.captured, services.captureDeadlineMs);
 }
 
+/** A run with no prompt of its own (`/retry`, a wake) gets its own turn, or its
+ *  edits would belong to none. A run that continues an open turn joins it. */
+export function agentStart(services: ExtensionServices, typed: AnyContext): Promise<void> {
+  const sessionId = liveSessionId(services, typed);
+  if (services.sessions.get(sessionId)?.turn?.open) return Promise.resolve();
+  // Read first: opening the turn clears it.
+  const { toolBeforeTurn } = services.flags;
+  const started = beforeAgentStart(services, typed);
+  const turn = services.sessions.get(sessionId)?.turn;
+  if (turn?.phase === "opening") {
+    turn.opening = started.catch(() => undefined);
+    turn.late = toolBeforeTurn;
+  }
+  return started;
+}
+
 /** `before_agent_start` stops waiting for the before-snapshot at the handler
  *  deadline, so tools can be called while git still reads the workspace. */
 export async function toolCall(services: ExtensionServices, typed: AnyContext): Promise<void> {
   const state = services.sessions.get(liveSessionId(services, typed));
   const turn = state?.turn;
+  // A subagent can share this runner; its tools are no sign of a run here.
+  if (!turn?.open && typed.agent?.kind !== "sub") services.flags.toolBeforeTurn = true;
   if (!turn || turn.late || services.flags.closing) return;
-  // The host already gave up on `before_agent_start`: do not hold its tools too.
-  if (turn.phase === "opening") turn.late = true;
-  // Only the turn's own snapshot: an earlier turn's never becomes its baseline.
-  if (state.capture !== turn) return;
-  if (await timedOutAfter(turn.captured, services.toolCallDeadlineMs)) turn.late = true;
+  let { captured } = turn;
+  if (turn.phase === "opening") {
+    // The host already gave up on `before_agent_start`: do not hold its tools too.
+    if (!turn.opening) {
+      turn.late = true;
+      return;
+    }
+    // It never waited for `agent_start`: a retried tool call can get here first.
+    captured = turn.opening.then(() => turn.captured);
+  } else if (state.capture !== turn) {
+    // Only the turn's own snapshot: an earlier turn's never becomes its baseline.
+    return;
+  }
+  if (await timedOutAfter(captured, services.toolCallDeadlineMs)) turn.late = true;
 }

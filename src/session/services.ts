@@ -117,13 +117,11 @@ export type ExtensionServices = {
      *    Its `agent_start` reopens the run; anything else first settles the
      *    turn (`settleContinuation`). */
     run: "idle" | "open" | "held";
-    /** A `before_agent_start` since the last settling `agent_end` opened a
-     *  turn. Not implied by `run`: a continuation the host starts after
-     *  `/undo` settled its turn runs without one. A steering or follow-up
-     *  message the host injects into a running loop emits
-     *  `before_agent_start` again, but the loop still ends with one
-     *  `agent_end`: in an `open` run with this set, it joins that turn. */
-    turnOpen: boolean;
+    /** A tool was called with no turn open, since the last turn opened. OMP
+     *  queues `agent_start` behind this extension's running handlers but never
+     *  `tool_call`, so it may be the next promptless run's: that turn's
+     *  before-snapshot could hold the tool's edits. */
+    toolBeforeTurn: boolean;
     /** This copy runs under Pi (`isPiSessionStart`): every `agent_end` holds
      *  the turn open, and `agent_settled` (or the next prompt, command or
      *  navigation) ends it. */
@@ -180,7 +178,7 @@ export function createServices(deps: OmpUndoRedoDependencies): ExtensionServices
       servesMainSession: false,
       servesSubagent: false,
       run: "idle",
-      turnOpen: false,
+      toolBeforeTurn: false,
       runsEndAtSettle: false,
       pendingNavigationSourceSessionId: null,
     },

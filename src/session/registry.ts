@@ -22,7 +22,7 @@ import {
 import type { SessionNavigation } from "./navigation.js";
 import type { ExtensionServices } from "./services.js";
 import { agentEnd, settleContinuation } from "./turn-end.js";
-import { beforeAgentStart, dropTurn, releasePending, toolCall } from "./turn-start.js";
+import { agentStart, beforeAgentStart, dropTurn, releasePending, toolCall } from "./turn-start.js";
 
 /** Why `/undo` or `/redo` cannot run now, or the navigation to run it on. */
 export type CommandNavigation =
@@ -47,7 +47,7 @@ export type SessionRegistry = {
   rememberNavigationSource(event: unknown, ctx: AnyContext): void;
   adoptSwitchedSession(typed: AnyContext): Promise<void>;
   beforeAgentStart(typed: AnyContext): Promise<void>;
-  agentStart(): void;
+  agentStart(typed: AnyContext): Promise<void>;
   toolCall(typed: AnyContext): Promise<void>;
   agentEnd(typed: AnyContext, willContinue?: boolean): Promise<void>;
   settleContinuation(typed: AnyContext): Promise<void>;
@@ -415,9 +415,13 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       await settleContinuation(services, typed);
       await beforeAgentStart(services, typed);
     },
-    agentStart: () => {
+    // Leaves `pendingNavigationSourceSessionId` set, unlike a prompt: OMP can
+    // start a scheduled retry while a switch still awaits its pre-event, and
+    // the switch would then lose the session it leaves.
+    agentStart: (typed) => {
       if (services.flags.run !== "open") services.runEnd = Promise.withResolvers<void>();
       services.flags.run = "open";
+      return agentStart(services, typed);
     },
     toolCall: (typed) => toolCall(services, typed),
     agentEnd: (typed, willContinue) => agentEnd(services, typed, willContinue),

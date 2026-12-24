@@ -221,7 +221,6 @@ export function agentEnd(
   services.flags.run = willContinue ? "held" : "idle";
   services.runEnd.resolve();
   if (willContinue) return Promise.resolve();
-  services.flags.turnOpen = false;
   const sessionId = liveSessionId(services, typed);
   // A lookup, not stateOf: a turn with no record (a subagent's) has nothing to
   // finalize and must not leave an empty record behind.

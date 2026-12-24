@@ -167,6 +167,13 @@ OMP stops waiting for `before_agent_start` after 30 s and runs the turn, which c
 `opening` when git hangs. Its first tool call, or its `agent_end`, rules the snapshot out: the turn
 is recorded session-only.
 
+A run with no prompt of its own (`/retry`, an agent-initiated wake) sends no `before_agent_start`:
+its `agent_start` opens the `Turn`, unless it continues one still open. OMP does not wait for that
+handler, so tool calls also wait while such a turn is `opening`, within their usual limit. Nor does
+it queue `tool_call` behind the extension's running handlers, as it does `agent_start`, so the run's
+first tool call can come before its turn. A tool called with no turn open therefore rules out the
+snapshot of a turn the next `agent_start` opens: the snapshot could already hold the tool's edits.
+
 The host's agent loop is separate and one per extension copy: `flags.run` is `idle`, `open`, or
 `held` (between loops of one run, for a continuation).
 

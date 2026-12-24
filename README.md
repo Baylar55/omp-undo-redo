@@ -39,6 +39,7 @@ In Pi, confirm with `pi list` and restart the TUI; `/undo` and `/redo` then appe
 ## Usage
 
 - `/undo` goes back to the latest prompt, dropping the assistant's reply and tool activity and restoring the files changed in that turn. The prompt itself stays in the session tree.
+- After OMP's `/retry`, the retry is a turn of its own: the first `/undo` goes back to where the retry started (the failed reply, or the tool calls it ran again), the next one to the prompt.
 - `/redo` reapplies the last undo. A new prompt or any other successful tree or session navigation clears redo history; `/undo`, `/redo`, and cancelled or no-op navigation keep it.
 
 Neither command takes arguments or starts a model turn. Both wait for the agent to become idle (no time limit), then up to 3 s each for an in-flight snapshot and for the last turn's finalize; if either is still running, nothing changes and you get a warning.

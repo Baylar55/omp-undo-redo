@@ -316,6 +316,46 @@ describe("a session the host moved to a new id", () => {
     }
   });
 
+  it.each([
+    ["a prompt", "a prompt"],
+    ["/retry", "a prompt"],
+    ["a prompt", "/retry"],
+  ])("after a switch cut off a run of %s, records the next one, of %s", async (cutOff, next) => {
+    const cwd = await makeRepository();
+    const p1 = entry("p1", null, "user");
+    const [p2, r2] = [entry("p2", null, "user"), entry("r2", "p2", "assistant")];
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never);
+      const ctx = context(cwd, "cut-off");
+      const session = movable(ctx, "cut-off");
+      ctx.leaf = p1.id;
+      ctx.branch = ctx.entries = [p1];
+      await pi.emit("session_start", ctx);
+      if (cutOff === "a prompt") await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      // OMP detaches the agent, aborts the run and closes it with no agent_end.
+      await pi.emit("session_before_switch", ctx);
+      session.open("next");
+      ctx.leaf = p2.id;
+      ctx.branch = ctx.entries = [p2];
+      await pi.emit("session_switch", ctx);
+
+      navigable(ctx, [p2, r2]);
+      if (next === "a prompt") await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "t1\n");
+      ctx.leaf = r2.id;
+      ctx.branch = ctx.entries = [p2, r2];
+      await pi.emit("agent_end", ctx);
+      expect(await undoSettled(pi, ctx)).toMatch(/^Undid last turn/);
+      expect([ctx.leaf, await tracked(cwd)]).toEqual([p2.id, "base\n"]);
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
   it("still follows a move after a cancelled switch", async () => {
     const cwd = await makeRepository();
     const [p1, r1] = [entry("p1", null, "user"), entry("r1", "p1", "assistant")];

@@ -48,7 +48,9 @@ export function registerEvents(
     track(() => registry.beforeAgentStart(ctx), services.activeOperations),
   );
 
-  pi.on("agent_start", registry.agentStart);
+  pi.on("agent_start", (_event, ctx) =>
+    track(() => registry.agentStart(ctx), services.activeOperations),
+  );
 
   // Every tool (built-in, custom, MCP, subagent) passes through the host's
   // `tool_call` gate before executing. Returning undefined never blocks it.

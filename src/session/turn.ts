@@ -25,6 +25,9 @@ export class Turn {
   /** A tool ran before the before-snapshot finished, which may then hold the
    *  turn's own edits: it is discarded instead of recorded as the baseline. */
   late = false;
+  /** Set on a turn `agent_start` opened, whose handler OMP does not wait for:
+   *  settles once the turn left `opening` (or failed to). Never rejects. */
+  opening?: Promise<void>;
 
   /** `startLeaf`: the leaf the turn started from; every checkpoint it is given
    *  carries it as `parentLeafId`. */
@@ -32,6 +35,12 @@ export class Turn {
 
   get phase(): TurnState["phase"] {
     return this.state.phase;
+  }
+
+  /** No `agent_end` claimed it yet: a message steered into the run, or a
+   *  continuation of it, joins this turn. */
+  get open(): boolean {
+    return this.state.phase !== "finalizing" && this.state.phase !== "closed";
   }
 
   /** Settles once the before-snapshot did, its checkpoint delivered or
