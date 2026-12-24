@@ -169,7 +169,13 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       if (work && (await timedOutAfter(work, services.captureDeadlineMs))) return { status };
     }
     const navigation = await ensureNavigation(services, typed);
-    return navigation ? { status: "ready", navigation } : { status: "closing" };
+    if (!navigation) return { status: "closing" };
+    // The session moved and a turn began finalizing during the wait above: the
+    // navigation is still the old folder's, and would restore files there.
+    if (sessions.get(liveSessionId(services, typed))?.backend?.cwd !== typed.cwd) {
+      return { status: "finalizing" };
+    }
+    return { status: "ready", navigation };
   }
 
   async function suspendDetached(

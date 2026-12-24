@@ -122,6 +122,10 @@ export async function beforeAgentStart(
   // Ended or dropped meanwhile (shutdown, a session start or switch): too late
   // to capture.
   if (turn.phase !== "opening") return;
+  if (!backend) {
+    turn.settle(turn.boundaryOnly());
+    return;
+  }
   state.backend = backend;
   if (backend.kind === "session") {
     notifySessionOnly(services, typed, sessionId, backend.reason);

@@ -16,13 +16,17 @@ import type { CwdGitRunnerFactory, GitRepository, GitRunner } from "../types.js"
 import type { SessionNavigation } from "./navigation.js";
 import type { Turn } from "./turn.js";
 
+/** A session's backend and the folder (`ctx.cwd`) it was resolved for: `/move`,
+ *  `/wt` and `!cd` change the folder but keep the session. */
+export type SessionBackend = FileBackend & { cwd: string };
+
 /** One session's turn and navigation state. The last three fields can name
  *  three different turns: one finalizing, the next one capturing, and the
  *  latest, which started while that capture ran. */
 export type SessionState = {
   navigation?: SessionNavigation;
   initialization?: Promise<SessionNavigation>;
-  backend?: FileBackend;
+  backend?: SessionBackend;
   /** The latest turn, whatever its phase. */
   turn?: Turn;
   /** The turn whose before-snapshot is running, at most one per session. */

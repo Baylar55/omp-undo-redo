@@ -88,8 +88,11 @@ async function resolveNavigation(
   const known = state.navigation ?? (await state.initialization);
   if (known) return known;
   if (typed.sessionManager.getSessionId() !== sessionId) return null;
+  // For the folder the turn started in: the session may have moved since, and
+  // the new folder's navigation must never hold a checkpoint of the old one.
+  const turnCtx = { ...typed, cwd: state.backend?.cwd ?? typed.cwd };
   const nav =
-    (await ensureNavigation(services, typed, turnStartLeaf)) ??
+    (await ensureNavigation(services, turnCtx, turnStartLeaf)) ??
     createNavigation(typed, sessionId, undefined, services.runtimeStore, services.gitRunnerFor);
   state.navigation = nav;
   return nav;

@@ -253,6 +253,16 @@ idle process keeps beating the old id's liveness marker until then (or until it 
 delays that history's expiry. Until its first write the host has not moved a resumed session, so
 an `/undo` there still saves to the old id's file, which another process may also own.
 
+OMP's `/move`, `/wt` and `!cd` change `ctx.cwd` and keep the session, again with no event, so
+`SessionState.backend` records the folder it was resolved for. At a turn start, `/undo` or `/redo`
+in another folder, `followFolder` (`session/controller.ts`) rebuilds the navigation there: earlier
+turns are session-only, the old folder's stored history keeps its turns but loses its redo, and its
+liveness marker is released. Moving within one worktree keeps the navigation. While the old folder's
+last turn is still finalizing after 3 s, a new turn is recorded session-only, a command refuses, and
+the next one tries again. A turn is always recorded in the navigation of the folder it started in.
+Linked worktrees share a store, so the first save after a move between them replaces the history
+file and the turns of the worktree left stay session-only after moving back.
+
 Before restoring files, `/undo` and `/redo` save a restore intent next to the history. On the next
 load `session/recovery.ts` checks whether the restore patch still applies from either snapshot:
 from the source means nothing changed, from the target moves the cursor, from neither leaves the
