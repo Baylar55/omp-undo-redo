@@ -19,12 +19,13 @@ import {
 } from "./restore-scope.js";
 import type { TreeChange } from "./restore-scope.js";
 
-/** `nestedRepositories` and `unreadableFiles`: paths whose contents the
- *  restore could not touch, relative to the worktree root (see
- *  `pathsOutsideSnapshots`). `restoredFiles`: every path the restore wrote,
- *  created or deleted, relative to the worktree root. The snapshots cover the
- *  whole worktree, so this includes edits made during the turn by anyone
- *  else (an editor, another process), not only the agent's.
+/** `nestedRepositories` (with the files the turn moved out of one) and
+ *  `unreadableFiles`: paths whose contents the restore could not touch,
+ *  relative to the worktree root (see `pathsOutsideSnapshots`).
+ *  `restoredFiles`: every path the restore wrote, created or deleted, relative
+ *  to the worktree root. The snapshots cover the whole worktree, so this
+ *  includes edits made during the turn by anyone else (an editor, another
+ *  process), not only the agent's.
  *  `conflictedFiles`: the paths `git apply --check` refused or would have
  *  patched in the wrong place (see `misplacedHunkPaths`), relative to the
  *  worktree root; empty when its output named none. `linkedFiles`: the paths
@@ -65,7 +66,7 @@ export async function applyCheckpoint(
   // Read first: failing after the patch landed would misreport a restore.
   const outside = await pathsOutsideSnapshots(git, sourceHash, targetHash, ownedPaths);
   if (!outside) return { status: "failed" };
-  const { nestedRepositories, unreadablePins, keptPins } = outside;
+  const { nestedRepositories, movedOutFiles, filePins, keptPins } = outside;
   // A folder keeps its trailing "/", so the report tells it from a file.
   const unreadableFiles = [...outside.unreadableFiles, ...outside.unreadableDirectories].sort();
   let config: string[] = [];
@@ -78,7 +79,7 @@ export async function applyCheckpoint(
     git,
     sourceHash,
     targetHash,
-    [...unreadablePins, ...keptPins],
+    [...filePins, ...keptPins],
     nestedRepositories,
     ownedPaths,
     config,
@@ -88,7 +89,12 @@ export async function applyCheckpoint(
   if (applied === "interrupted") return { status: "failed", interrupted: true };
   if ("conflictedFiles" in applied) return { status: "conflict", ...applied };
   if ("linkedFiles" in applied) return { status: "linked", ...applied };
-  return { status: "applied", nestedRepositories, unreadableFiles, ...applied };
+  return {
+    status: "applied",
+    nestedRepositories: [...nestedRepositories, ...movedOutFiles].sort(),
+    unreadableFiles,
+    ...applied,
+  };
 }
 
 /** `git apply` without an index first deletes every path it modifies, then

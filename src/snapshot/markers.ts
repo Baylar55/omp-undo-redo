@@ -15,6 +15,12 @@ export const UNREADABLE_FILE_LINE = "Unreadable file outside snapshot: ";
 
 export const UNREADABLE_DIRECTORY_LINE = "Unreadable directory outside snapshot: ";
 
+/** Commit-message line of an after-snapshot naming, as a JSON string (any
+ *  path fits on one line), a file the turn moved out of a nested repository
+ *  (`movedOutFiles`). The snapshot holds it, but the one before the turn could
+ *  not, so its absence there does not mean the turn created it. */
+export const MOVED_OUT_FILE_LINE = "Moved out of a nested repository: ";
+
 /** Commit-message line of a snapshot captured with `core.autocrlf=false`:
  *  a file no text/eol attribute covers is stored as its bytes on disk.
  *  Snapshots without it went through the repository's `core.autocrlf`, and
@@ -91,9 +97,11 @@ export async function recordedExcludeRules(git: GitRunner, commit: string): Prom
   );
 }
 
-/** Paths a snapshot left out, relative to the worktree root. */
+/** Paths a snapshot left out, relative to the worktree root, and
+ *  `movedOutFiles` (`MOVED_OUT_FILE_LINE`). */
 export interface OutsideSnapshot {
   nestedRepositories: string[];
+  movedOutFiles: string[];
   unreadableFiles: string[];
   unreadableDirectories: string[];
 }
@@ -102,6 +110,7 @@ export function snapshotMessage(message: string, outside: OutsideSnapshot, rules
   const lines = [
     AUTOCRLF_OFF_LINE,
     ...outside.nestedRepositories.map((path) => `${NESTED_REPOSITORY_LINE}${path}`),
+    ...outside.movedOutFiles.map((path) => `${MOVED_OUT_FILE_LINE}${JSON.stringify(path)}`),
     ...outside.unreadableFiles.map((path) => `${UNREADABLE_FILE_LINE}${path}`),
     ...outside.unreadableDirectories.map((path) => `${UNREADABLE_DIRECTORY_LINE}${path}`),
     ...(rules ? [`${EXCLUDE_RULES_LINE}${rules}`] : []),

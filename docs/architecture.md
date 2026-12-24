@@ -84,6 +84,7 @@ src/
 │   ├── markers.ts               commit-message markers, autocrlf helpers, OutsideSnapshot
 │   ├── index-leases.ts          alternate-index lease pool (IndexLeasePool, one per extension copy)
 │   ├── tree.ts                  build one snapshot commit (fresh or from a lease)
+│   ├── nested-files.ts          files a turn moved out of a nested repository
 │   ├── checkpoint-refs.ts       checkpoint ref names, promotion, release
 │   ├── capture.ts               prepareBeforeTurn, finishAfterTurn
 │   ├── restore-scope.ts         which paths a restore may touch
@@ -352,7 +353,10 @@ the same way, in both directions, and report it as not restored.
 
 A nested repository is recorded as a gitlink, or a marker when it has no commit, never its files.
 Restores pin every path under one that either snapshot saw, so a turn that adds or removes its
-`.git` cannot make undo delete its files.
+`.git` cannot make undo delete its files. For files moved out of one, the before-snapshot keeps in
+memory the identity (device, inode, times) of every file inside, except in folders named in the
+built-in ignore list. An added file with such an identity that left its old place is recorded as a
+marker in the after-snapshot, and restores pin it too (`snapshot/nested-files.ts`).
 
 Each capture copies into the store every snapshot object the user's `HEAD` does not reach (content
 of a reset or amended commit, a staged-then-dropped file, an old version a file was reverted to),

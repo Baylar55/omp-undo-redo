@@ -2,14 +2,18 @@ import { once } from "node:events";
 import { execFile, spawn } from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
 import {
+  appendFile,
   mkdir,
   chmod,
+  copyFile,
+  link,
   lstat,
   mkdtemp,
   readdir,
   readFile,
   realpath,
   readlink,
+  rename,
   rm,
   stat,
   symlink,
@@ -3702,6 +3706,125 @@ describe("applyCheckPaths", () => {
       "link",
       "run.sh",
     ]);
+  });
+});
+
+describe("files moved out of a nested repository", () => {
+  /** A repository with a nested one, `sub`, holding `files` (path = content). */
+  async function withNested(files: string[], commit: boolean) {
+    const { cwd, git, snap } = await makeRepo();
+    await initializeBranch(git, cwd);
+    await mkdir(join(cwd, "sub", "src"), { recursive: true });
+    for (const file of files) await writeFile(join(cwd, "sub", file), `${file}\n`);
+    const subGit = gitRunner(join(cwd, "sub"));
+    await subGit(["init", "-q"]);
+    if (commit) {
+      const identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+      await subGit([...identity, "commit", "-q", "--allow-empty", "-m", "s"]);
+    }
+    return { cwd, snap, at: (path: string) => join(cwd, path) };
+  }
+
+  it.each([
+    ["committed", true],
+    ["commitless", false],
+  ])("undo and redo leave them, and only them, in place (%s)", async (name, commit) => {
+    const sessionId = `moved-out-${name}`;
+    const { cwd, snap, at } = await withNested(
+      ["moved", "edited", "copied", "linked", "src/deep"],
+      commit,
+    );
+    try {
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rename(at("sub/moved"), at("moved"));
+      await rename(at("sub/edited"), at("edited"));
+      await appendFile(at("edited"), "more\n");
+      await rename(at("sub/src"), at("src"));
+      // Still in the nested repository, so nothing is lost by deleting these.
+      await copyFile(at("sub/copied"), at("copied"));
+      await link(at("sub/linked"), at("linked"));
+      await writeFile(at("created"), "created\n");
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      const applied = {
+        status: "applied",
+        nestedRepositories: ["edited", "moved", "src/deep", "sub"],
+        unreadableFiles: [],
+        restoredFiles: ["copied", "created", "linked"],
+      };
+      const kept = [".git", "edited", "moved", "src", "sub", "tracked.txt"];
+      for (let round = 0; round < 2; round += 1) {
+        expect(await applyCheckpoint(snap, afterHash, beforeHash)).toEqual(applied);
+        expect((await readdir(cwd)).sort()).toEqual(kept);
+        expect(await readFile(at("edited"), "utf8")).toBe("edited\nmore\n");
+        expect(await readFile(at("src/deep"), "utf8")).toBe("src/deep\n");
+        expect((await readdir(at("sub"))).sort()).toEqual([".git", "copied", "linked"]);
+        expect(await applyCheckpoint(snap, beforeHash, afterHash)).toEqual(applied);
+        expect((await readdir(cwd)).sort()).toEqual(
+          [...kept, "copied", "created", "linked"].sort(),
+        );
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
+  });
+
+  it("undo still restores a file or folder whose place a moved file took", async () => {
+    const sessionId = "moved-out-clash";
+    const { cwd, snap, at } = await withNested(["a", "b"], true);
+    try {
+      await writeFile(at("x"), "file\n");
+      await mkdir(at("y"));
+      await writeFile(at("y/old"), "old\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rm(at("x"));
+      await mkdir(at("x"));
+      await rename(at("sub/a"), at("x/a"));
+      await rm(at("y"), { recursive: true });
+      await rename(at("sub/b"), at("y"));
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      expect(await applyCheckpoint(snap, afterHash, beforeHash)).toMatchObject({
+        status: "applied",
+        nestedRepositories: ["sub"],
+      });
+      expect(await readFile(at("x"), "utf8")).toBe("file\n");
+      expect(await readFile(at("y/old"), "utf8")).toBe("old\n");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
+  });
+
+  it("undo deletes a new file that got a deleted nested file's inode number", async () => {
+    const sessionId = "moved-out-inode-reuse";
+    const { cwd, snap, at } = await withNested(["old"], true);
+    try {
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rename(at("sub/old"), at("created"));
+      // Same number, other times: what a reused inode looks like.
+      const nestedFiles = new Map(
+        [...before.nestedFiles!].map(([id, file]) => [
+          id,
+          { ...file, birthtimeNs: 1n, mtimeNs: 1n },
+        ]),
+      );
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, { ...before, nestedFiles }, null, null, defaultPool),
+      );
+      expect(await applyCheckpoint(snap, afterHash, beforeHash)).toMatchObject({
+        nestedRepositories: ["sub"],
+        restoredFiles: ["created"],
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
   });
 });
 

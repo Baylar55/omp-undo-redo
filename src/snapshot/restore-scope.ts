@@ -6,6 +6,7 @@ import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
 import {
   AUTOCRLF_OFF_LINE,
+  MOVED_OUT_FILE_LINE,
   NESTED_REPOSITORY_LINE,
   UNREADABLE_DIRECTORY_LINE,
   UNREADABLE_FILE_LINE,
@@ -145,9 +146,9 @@ export async function pinnedTree(
 }
 
 interface SnapshotsOutside extends OutsideSnapshot {
-  /** `--index-info -z` entries pinning every unreadable file to its source
-   *  entry (a removal when the source has none). */
-  unreadablePins: string[];
+  /** `--index-info -z` entries pinning every unreadable or moved-out file to
+   *  its source entry (a removal when the source has none). */
+  filePins: string[];
   /** `--index-info -z` entries pinning every path the two commits disagree
    *  on to its source entry (a removal when the source has none) under the
    *  extension's own directories and under unreadable directories. Only
@@ -162,7 +163,9 @@ interface SnapshotsOutside extends OutsideSnapshot {
 /** Paths neither commit holds the contents of. Nested repositories: gitlinks
  *  (a submodule or committed nested repository is recorded as its HEAD commit
  *  only, and `git apply` without an index skips gitlink hunks) plus the ones a
- *  snapshot left out for having no commit. Unreadable files and directories: a
+ *  snapshot left out for having no commit. `movedOutFiles`: undo must not
+ *  delete one (`MOVED_OUT_FILE_LINE`), so redo finds it still there; they get
+ *  `filePins`, like unreadable files. Unreadable files and directories: a
  *  snapshot's entries for one are stale or missing, so the restore must leave
  *  it on disk alone. `ownedPaths`: the extension's directories inside the
  *  worktree (`ownedPathsInWorktree`). Both get `keptPins`. Null when a commit
@@ -182,6 +185,7 @@ export async function pathsOutsideSnapshots(
   ownedPaths: readonly string[] = [],
 ): Promise<SnapshotsOutside | null> {
   const nested = new Set<string>();
+  const movedOut = new Set<string>();
   const unreadable = new Set<string>();
   const unreadableDirectories = new Set<string>();
   let autocrlfOff = true;
@@ -194,6 +198,8 @@ export async function pathsOutsideSnapshots(
     for (const line of lines) {
       if (line.startsWith(NESTED_REPOSITORY_LINE)) {
         nested.add(line.slice(NESTED_REPOSITORY_LINE.length));
+      } else if (line.startsWith(MOVED_OUT_FILE_LINE)) {
+        movedOut.add(JSON.parse(line.slice(MOVED_OUT_FILE_LINE.length)) as string);
       } else if (line.startsWith(UNREADABLE_FILE_LINE)) {
         unreadable.add(line.slice(UNREADABLE_FILE_LINE.length));
       } else if (line.startsWith(UNREADABLE_DIRECTORY_LINE)) {
@@ -201,9 +207,10 @@ export async function pathsOutsideSnapshots(
       }
     }
   }
+  const pinnedFiles = new Set([...unreadable, ...movedOut]);
   const sourceEntries = new Map<string, string>();
   // The first path to pin that is not UTF-8 (see the doc comment).
-  let undecodable = [...unreadable, ...unreadableDirectories].find((path) =>
+  let undecodable = [...pinnedFiles, ...unreadableDirectories].find((path) =>
     path.includes("\uFFFD"),
   );
   // Entries kept at their source state: [source, target].
@@ -224,7 +231,7 @@ export async function pathsOutsideSnapshots(
       for (const entry of entries) {
         const path = entry.slice(entry.indexOf("\t") + 1);
         if (entry.startsWith("160000 ")) nested.add(path);
-        if (commit === sourceHash && unreadable.has(path)) sourceEntries.set(path, entry);
+        if (commit === sourceHash && pinnedFiles.has(path)) sourceEntries.set(path, entry);
         if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
           if (path.includes("\uFFFD")) undecodable ??= path;
           keptEntries[side]!.set(path, entry);
@@ -256,9 +263,10 @@ export async function pathsOutsideSnapshots(
   }
   return {
     nestedRepositories: [...nested].sort(),
+    movedOutFiles: [...movedOut],
     unreadableFiles: [...unreadable].sort(),
     unreadableDirectories: [...unreadableDirectories].sort(),
-    unreadablePins: [...unreadable].map(
+    filePins: [...pinnedFiles].map(
       (path) => `${sourceEntries.get(path) ?? `${removal}\t${path}`}\0`,
     ),
     keptPins,

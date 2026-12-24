@@ -41,9 +41,10 @@ export type NavigationResult =
   /** `restoredFiles` (worktree root relative): every path the restore wrote,
    *  created or deleted, whoever last edited it. */
   | { status: "moved"; files: "restored"; restoredFiles: string[] }
-  /** Restored everything the snapshot holds; `nestedRepositories` and
-   *  `unreadableFiles` (worktree root relative; a folder git could not open
-   *  ends in "/") are outside it and were not restored. */
+  /** Restored everything the snapshot holds; `nestedRepositories` (with the
+   *  files the turn moved out of one) and `unreadableFiles` (worktree root
+   *  relative; a folder git could not open ends in "/") are outside it and
+   *  were not restored. */
   | {
       status: "moved";
       files: "partial";
@@ -199,6 +200,18 @@ export interface RestoreIntent {
   afterHash: string;
 }
 
+/** What stays the same when a file is moved within its file system. */
+export interface FileIdentity {
+  /** Device and inode number. */
+  id: string;
+  birthtimeNs: bigint;
+  mtimeNs: bigint;
+}
+
+/** By `id`: the files inside nested repositories, `path` relative to the
+ *  worktree root. */
+export type NestedFiles = ReadonlyMap<string, FileIdentity & { path: string }>;
+
 export interface PendingGitCheckpoint {
   kind: "git";
   repository: GitRepository;
@@ -206,6 +219,9 @@ export interface PendingGitCheckpoint {
   beforeRef: string;
   checkpointId: string;
   snapshotIndexLease?: SnapshotIndexLease;
+  /** As the turn started, so its after-snapshot can tell which files the turn
+   *  moved out of a nested repository. */
+  nestedFiles?: NestedFiles;
   parentLeafId: string | null;
 }
 

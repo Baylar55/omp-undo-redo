@@ -15,7 +15,8 @@ import { pinBorrowedObjects } from "../store/pinning.js";
 import { persistentIndexKey } from "./index-leases.js";
 import type { IndexLeasePool } from "./index-leases.js";
 import { createSnapshotCommitFromLease, createSnapshotCommit } from "./tree.js";
-import type { SnapshotResult } from "./tree.js";
+import type { FindMovedOut, SnapshotResult } from "./tree.js";
+import { movedOutFiles, nestedFiles } from "./nested-files.js";
 import { newCheckpointId, checkpointRefs, releasePendingCheckpoint } from "./checkpoint-refs.js";
 
 export type PrepareBeforeTurnResult =
@@ -105,7 +106,11 @@ export async function prepareBeforeTurn(
       reason: snapshot.reason === "invalid_head" ? "invalid_head" : "before_snapshot_failed",
     };
   }
-  if (!(await pinBorrowedObjects(git, repository, snapshot.tree))) {
+  const [pinned, files] = await Promise.all([
+    pinBorrowedObjects(git, repository, snapshot.tree),
+    nestedFiles(git, repository.worktree, snapshot.tree, snapshot.commitless),
+  ]);
+  if (!pinned) {
     await pool.releaseSnapshotIndexLease(lease);
     return { status: "session_only", reason: "before_snapshot_failed" };
   }
@@ -133,6 +138,7 @@ export async function prepareBeforeTurn(
       beforeRef,
       checkpointId,
       ...(lease ? { snapshotIndexLease: lease } : {}),
+      ...(files.size > 0 ? { nestedFiles: files } : {}),
       parentLeafId: null,
     },
   };
@@ -142,7 +148,7 @@ export async function finishAfterTurn(
   git: GitRunner,
   before: Pick<
     PendingGitCheckpoint,
-    "repository" | "beforeHash" | "beforeRef" | "snapshotIndexLease"
+    "repository" | "beforeHash" | "beforeRef" | "snapshotIndexLease" | "nestedFiles"
   >,
   parentLeafId: string | null,
   leafId: string | null,
@@ -151,12 +157,17 @@ export async function finishAfterTurn(
   let snapshot: SnapshotResult;
   let lease = before.snapshotIndexLease;
   const ownedPaths = ownedPathsInWorktree(before.repository);
+  const files = before.nestedFiles;
+  const findMovedOut: FindMovedOut | undefined =
+    files &&
+    ((tree) => movedOutFiles(git, before.repository.worktree, files, before.beforeHash, tree));
   if (lease) {
     snapshot = await createSnapshotCommitFromLease(
       git,
       lease,
       "omp-undo-redo: after turn",
       ownedPaths,
+      findMovedOut,
     );
     if (!("hash" in snapshot)) {
       // HEAD moved (or another failure occurred) since the turn began: the
@@ -172,6 +183,7 @@ export async function finishAfterTurn(
         key !== undefined,
         before.repository.gitDir,
         ownedPaths,
+        findMovedOut,
       );
       lease = "hash" in snapshot ? snapshot.snapshotIndexLease : undefined;
       if (lease && key !== undefined) pool.markLeaseInUse(lease, key);
@@ -185,6 +197,7 @@ export async function finishAfterTurn(
       false,
       before.repository.gitDir,
       ownedPaths,
+      findMovedOut,
     );
   }
   const pending = { ...before, snapshotIndexLease: lease };

@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -485,6 +485,25 @@ describe("session-only lifecycle fallback", () => {
         }
       });
     }
+
+    it("keeps and names a file the turn moved out of a nested repository", async () => {
+      const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-nested-moved-"));
+      try {
+        await writeFile(join(cwd, "top.txt"), "base\n");
+        await nestedRepository(join(cwd, "app"), true);
+        await writeFile(join(cwd, "app", "notes.txt"), "uncommitted\n");
+
+        const ctx = await undoTurn(cwd, "app", "nested-moved", () =>
+          rename(join(cwd, "app", "notes.txt"), join(cwd, "notes.txt")),
+        );
+        for (const { message } of ctx.ui.notifications.slice(-2)) {
+          expect(message).toContain(`${NOT_RESTORED}: app, notes.txt. Restored files: top.txt.`);
+        }
+        expect(await readFile(join(cwd, "notes.txt"), "utf8")).toBe("uncommitted\n");
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
 
     it("keeps the files of a folder the turn made a nested repository", async () => {
       const cwd = await makeRepository("omp-undo-redo-nested-added-");

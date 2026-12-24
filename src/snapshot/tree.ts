@@ -28,8 +28,9 @@ const UNOPENED_DIRECTORY_WARNING = /^warning: could not open directory '(.*)': [
 /** Any case: case-insensitive file systems serve `.GITIGNORE` to git as `.gitignore`. */
 const GITIGNORE_PATH = /(?:^|\/)\.gitignore$/i;
 
+/** `commitless`: nested repositories left out for having no commit. */
 export type SnapshotResult =
-  | { hash: string; tree: string; snapshotIndexLease?: SnapshotIndexLease }
+  | { hash: string; tree: string; commitless: string[]; snapshotIndexLease?: SnapshotIndexLease }
   | { reason: "invalid_head" | "snapshot_failed" };
 
 type SeedSnapshotIndexResult =
@@ -122,19 +123,30 @@ async function seedSnapshotIndex(
   return empty.code === 0 ? { status: "empty" } : { status: "failed" };
 }
 
+/** Lists the files of the tree just written that the turn moved out of a
+ *  nested repository (`movedOutFiles`); null fails the snapshot. */
+export type FindMovedOut = (tree: string) => Promise<string[] | null>;
+
 async function createCommitForTree(
   git: GitRunner,
   treeHash: string,
   message: string,
+  outside: OutsideSnapshot,
+  rules: string,
+  findMovedOut?: FindMovedOut,
 ): Promise<SnapshotResult> {
+  const movedOutFiles = findMovedOut ? await findMovedOut(treeHash) : [];
+  if (!movedOutFiles) return { reason: "snapshot_failed" };
   // Through stdin: the message carries the exclude rules, which can outgrow
   // Windows' 32K command line. `-m` would end it with the same newline.
   const commit = await invoke(git, [...GIT_AUTHOR, "commit-tree", treeHash, "-F", "-"], {
-    stdin: `${message}\n`,
+    stdin: `${snapshotMessage(message, { ...outside, movedOutFiles }, rules)}\n`,
   });
   if (commit.code !== 0) return { reason: "snapshot_failed" };
   const commitHash = commit.stdout.trim();
-  return commitHash ? { hash: commitHash, tree: treeHash } : { reason: "snapshot_failed" };
+  return commitHash
+    ? { hash: commitHash, tree: treeHash, commitless: outside.nestedRepositories }
+    : { reason: "snapshot_failed" };
 }
 
 /** A lease is usable only while its baseline still describes HEAD: the same
@@ -371,6 +383,7 @@ async function addWorktree(
   );
   const outside: OutsideSnapshot = {
     nestedRepositories: [],
+    movedOutFiles: [],
     unreadableFiles: [],
     unreadableDirectories: [],
   };
@@ -429,6 +442,7 @@ export async function createSnapshotCommit(
   retainIndex = false,
   gitDir?: string,
   ownedPaths: readonly string[] = [],
+  findMovedOut?: FindMovedOut,
 ): Promise<SnapshotResult> {
   let tempDirectory: string | null = null;
   try {
@@ -449,11 +463,7 @@ export async function createSnapshotCommit(
     if (tree.code !== 0) return { reason: "snapshot_failed" };
     const treeHash = tree.stdout.trim();
     if (!treeHash) return { reason: "snapshot_failed" };
-    const commit = await createCommitForTree(
-      git,
-      treeHash,
-      snapshotMessage(message, outside, rules),
-    );
+    const commit = await createCommitForTree(git, treeHash, message, outside, rules, findMovedOut);
     if (!("hash" in commit)) return commit;
     if (retainIndex && (seeded.status === "seeded" || seeded.status === "empty")) {
       const snapshotIndexLease: SnapshotIndexLease =
@@ -506,6 +516,7 @@ export async function createSnapshotCommitFromLease(
   lease: SnapshotIndexLease,
   message: string,
   ownedPaths: readonly string[] = [],
+  findMovedOut?: FindMovedOut,
 ): Promise<SnapshotResult> {
   const normalizationPath = join(lease.directory, `normalize-${randomUUID()}.nul`);
   const env = { GIT_INDEX_FILE: lease.indexPath };
@@ -567,7 +578,7 @@ export async function createSnapshotCommitFromLease(
     }
 
     if (!(await leaseBaselineCurrent(git, lease))) return { reason: "snapshot_failed" };
-    return createCommitForTree(git, treeHash, snapshotMessage(message, outside, rules));
+    return await createCommitForTree(git, treeHash, message, outside, rules, findMovedOut);
   } catch {
     return { reason: "snapshot_failed" };
   } finally {
