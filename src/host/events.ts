@@ -32,17 +32,17 @@ export function registerEvents(
   // `session_switch` and `session_branch` are OMP's. Pi has only the
   // pre-events (`session_before_switch`, and `session_before_fork` for a
   // fork); after them it shuts this copy down and starts a new one.
-  const adoptSwitchedSession = (_event: unknown, ctx: AnyContext) =>
-    track(() => registry.adoptSwitchedSession(ctx), services.activeOperations);
+  const adoptSwitchedSession = (ctx: AnyContext, cutsOffRun: boolean) =>
+    track(() => registry.adoptSwitchedSession(ctx, cutsOffRun), services.activeOperations);
   // OMP's types lack Pi's event names (OMP never emits them); the handler
   // shape is the same.
   const untypedPi = pi as unknown as { on(event: string, handler: typeof settle): void };
   const onPiOnly = (event: string, handler: typeof settle) => untypedPi.on(event, handler);
   pi.on("session_before_switch", leaveSession);
-  pi.on("session_switch", adoptSwitchedSession);
+  pi.on("session_switch", (event, ctx) => adoptSwitchedSession(ctx, event.reason !== "fork"));
   pi.on("session_before_branch", leaveSession);
   onPiOnly("session_before_fork", leaveSession);
-  pi.on("session_branch", adoptSwitchedSession);
+  pi.on("session_branch", (_event, ctx) => adoptSwitchedSession(ctx, false));
 
   pi.on("before_agent_start", (_event, ctx) =>
     track(() => registry.beforeAgentStart(ctx), services.activeOperations),

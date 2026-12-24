@@ -110,7 +110,8 @@ export type ExtensionServices = {
     servesSubagent: boolean;
     /** The host's agent loop. One per copy at a time, so not per session: a
      *  mid-run session switch must not strand it.
-     *  - `open`: between `agent_start` and `agent_end`.
+     *  - `open`: between `agent_start` and `agent_end`, or the `/new` or
+     *    `/resume` that cut the run off.
      *  - `held`: the last `agent_end` held the turn open (`willContinue`, or
      *    any one under Pi, `runsEndAtSettle`): the host may run a continuation
      *    (retry, compaction resume, todo reminder) with no prompt of its own.

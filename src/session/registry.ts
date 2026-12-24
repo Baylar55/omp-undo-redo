@@ -45,7 +45,9 @@ export type SessionRegistry = {
     event: { oldLeafId: string | null; newLeafId: string | null },
   ): Promise<void>;
   rememberNavigationSource(event: unknown, ctx: AnyContext): void;
-  adoptSwitchedSession(typed: AnyContext): Promise<void>;
+  /** `cutsOffRun`: the switch ended any run of the session left (`/new`,
+   *  `/resume`); a fork or branch does not. */
+  adoptSwitchedSession(typed: AnyContext, cutsOffRun: boolean): Promise<void>;
   beforeAgentStart(typed: AnyContext): Promise<void>;
   agentStart(typed: AnyContext): Promise<void>;
   toolCall(typed: AnyContext): Promise<void>;
@@ -296,7 +298,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   // The host emits no `session_start` for the session it switched to, so its
   // navigation is built here, before any turn: built lazily by that turn's
   // finalize, it would rebuild a branch that already holds the turn.
-  async function adoptSwitchedSession(typed: AnyContext): Promise<void> {
+  async function adoptSwitchedSession(typed: AnyContext, cutsOffRun: boolean): Promise<void> {
     if (services.flags.closing) return;
     if (!isMainSession(services, typed)) return;
     const sourceSessionId = services.flags.pendingNavigationSourceSessionId;
@@ -306,6 +308,12 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     // `liveSessionId` finds it and never refiles the source's (see there).
     const sessionId = liveSessionId(services, typed);
     stateOf(services, sessionId);
+    // OMP sends no `agent_end` for a run it cut off, except on a same-id
+    // reload: left `open`, `/undo` would wait for one and refuse.
+    if (cutsOffRun && sourceSessionId !== sessionId) {
+      services.flags.run = "idle";
+      services.runEnd.resolve();
+    }
     services.flags.pendingNavigationSourceSessionId = null;
     // Live again (a same-id reload, or a resume of a session still being left).
     services.leavingSessions.delete(sessionId);

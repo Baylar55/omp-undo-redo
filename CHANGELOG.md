@@ -16,7 +16,8 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 ### Fixed
 
 - `/undo` left the edits of a `/retry` (or of any run the agent started without a prompt) in place, yet reported success; such a run is now a turn of its own.
-- After `/new` or `/resume` cut off a running turn, the next prompt's edits were missing from the undo history.
+- After `/new` or `/resume` cut off a running turn, the next prompt's edits were missing from the undo history, and until that prompt `/undo` and `/redo` only said the turn was still being finalized.
+- After `/new` or `/resume` cut off a running turn, `/undo` could also revert your own edits, made between aborting the next prompt and sending it again.
 - After `/move`, `/wt` or `!cd`, `/undo` and `/redo` changed files in the folder you had left and kept the agent's edits in the new one, yet reported success.
 - `/undo` could report restored files while leaving a turn's edits in place, if the prompt was started twice during its snapshot or the turn's start hung on git for over 30 s.
 - A turn whose start hung on git for over 30 s could be missing from the undo history, or in it twice.

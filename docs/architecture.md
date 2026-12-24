@@ -175,7 +175,8 @@ first tool call can come before its turn. A tool called with no turn open theref
 snapshot of a turn the next `agent_start` opens: the snapshot could already hold the tool's edits.
 
 The host's agent loop is separate and one per extension copy: `flags.run` is `idle`, `open`, or
-`held` (between loops of one run, for a continuation).
+`held` (between loops of one run, for a continuation). OMP sends no `agent_end` for a run that `/new`
+or `/resume` cuts off, so the switch itself sets `idle`; a fork leaves the run going.
 
 `Turn`'s methods and `agentEnd` (`session/turn-end.ts`) are never `async`: ending the run, claiming
 the turn and registering its finalize are one step an `await` must not split. `npm run lint`
