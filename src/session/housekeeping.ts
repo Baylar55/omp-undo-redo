@@ -6,7 +6,7 @@ import { expireGitSessionHistories } from "../history/retention.js";
 import { track } from "../infra/async.js";
 import { canonicalCwd, checkpointNamespace, storeRootDirectory } from "../infra/paths.js";
 import { evictStalePrivateRepos, storeSource } from "../store/maintenance/eviction.js";
-import { removeStalePackedRefsLock, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
+import { removeStaleGitLocks, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
 import { sweepOrphanTempIndexes } from "../store/maintenance/temp-sweep.js";
 import { markGcPending } from "../store/refs.js";
 import type { GitRepository, GitRunner } from "../types.js";
@@ -98,7 +98,7 @@ export function expireRepository(
   if (existing) return existing;
   const expiration = (async () => {
     // Before expiry: a stale lock would fail its deletions and the gc below.
-    await removeStalePackedRefsLock(repository.storeDir);
+    await removeStaleGitLocks(repository.storeDir);
     const refsRemoved = await expireGitSessionHistories(
       repository,
       git,

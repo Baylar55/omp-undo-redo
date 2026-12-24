@@ -23,21 +23,41 @@ const PRIVATE_GC_TIMEOUT_MS = 15 * 60 * 1000;
  *  loses nothing. */
 const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
 
-/** A `packed-refs.lock` from a git killed during pack-refs (a gc past its
- *  ceiling, or on Windows dying with the terminal): git never removes it,
- *  and while it stands every ref deletion and every gc fails, so refs and
- *  objects grow without limit. A live holder keeps it for seconds; one older
- *  than twice the gc ceiling is debris, deleted like setup's stale
- *  `config.lock`.
+/** Fixed-name files whose leftovers fail later git commands in a store:
+ *  `packed-refs.lock` every ref deletion, `packed-refs.new` that of packed
+ *  refs, `gc.pid.lock` every gc before it frees anything, `commit-graph.lock`
+ *  every gc at its last step, so its `gc-pending` claim is never dropped. */
+const GIT_LOCKS = [
+  "packed-refs.lock",
+  "packed-refs.new",
+  "gc.pid.lock",
+  join("objects", "info", "commit-graph.lock"),
+];
+
+/** Deletes what a killed git (one past its timeout, or on Windows dying with
+ *  the terminal) left locked: `GIT_LOCKS` and any `<ref>.lock`, which fails
+ *  the deletion of its ref and so its session's expiry. Git never removes
+ *  them, so refs and objects would grow without limit. A live holder keeps
+ *  one for seconds; one older than twice the gc ceiling is debris, deleted
+ *  like setup's stale `config.lock`.
  *  shortcut: aged by this machine's clock, so on a shared store whose file
  *  server is over 30 minutes off it, a live lock could go; ask the store's
  *  clock, as `withStoreLock` does, if such a setup is ever seen. */
-export async function removeStalePackedRefsLock(storeDir: string): Promise<void> {
-  const lock = join(storeDir, "packed-refs.lock");
-  const info = await stat(lock).catch(() => null);
-  if (info && Date.now() - info.mtimeMs > 2 * PRIVATE_GC_TIMEOUT_MS) {
-    await rm(lock, { force: true }).catch(() => undefined);
-  }
+export async function removeStaleGitLocks(storeDir: string): Promise<void> {
+  // A directory git removes mid-listing fails it all; the next sweep retries.
+  const refs = await readdir(join(storeDir, "refs"), { recursive: true }).catch(
+    () => [] as string[],
+  );
+  // No ref can be named `*.lock`: git refuses it.
+  const refLocks = refs.filter((name) => name.endsWith(".lock")).map((name) => join("refs", name));
+  const cutoff = Date.now() - 2 * PRIVATE_GC_TIMEOUT_MS;
+  await Promise.all(
+    [...GIT_LOCKS, ...refLocks].map(async (name) => {
+      const lock = join(storeDir, name);
+      const info = await stat(lock).catch(() => null);
+      if (info && info.mtimeMs < cutoff) await rm(lock, { force: true }).catch(() => undefined);
+    }),
+  );
 }
 
 /** Best-effort `git prune` + `git gc` over a snapshot store. Runs outside

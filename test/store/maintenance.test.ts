@@ -43,7 +43,7 @@ import {
   historyRefPrefix,
   releaseRefs,
 } from "../../src/store/refs.js";
-import { removeStalePackedRefsLock } from "../../src/store/maintenance/gc.js";
+import { removeStaleGitLocks } from "../../src/store/maintenance/gc.js";
 import { withStoreLock } from "../../src/store/maintenance/lock.js";
 import { sweepOrphanTempIndexes } from "../../src/store/maintenance/temp-sweep.js";
 import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
@@ -896,12 +896,14 @@ describe("private-repo housekeeping", () => {
         // Unreferenced and fresh: what an in-flight capture has written.
         const inFlight = await out(["hash-object", "-w", "--stdin"], "SECRET=in-flight\n");
         const exists = async (object: string) => (await git(["cat-file", "-e", object])).code === 0;
-        // A gc killed in pack-refs left this behind: the sweep must clear it
-        // first, or the aged session's ref deletion fails on it.
-        const staleLock = join(repository.gitDir, "packed-refs.lock");
-        await writeFile(staleLock, "");
+        // Killed gits left these behind: the sweep must clear them first, or
+        // the aged session's ref deletion fails on them.
         const lockAge = new Date(Date.now() - 31 * 60 * 1000);
-        await utimes(staleLock, lockAge, lockAge);
+        for (const name of ["packed-refs.lock", `${aged.prefix}c1/before.lock`]) {
+          const staleLock = join(repository.gitDir, name);
+          await writeFile(staleLock, "");
+          await utimes(staleLock, lockAge, lockAge);
+        }
 
         const pi = new FakeExtensionApi();
         ompUndoRedo(pi as never, {});
@@ -1141,7 +1143,7 @@ describe("private-repo housekeeping", () => {
   }, 60000);
 });
 
-describe("stale packed-refs.lock", () => {
+describe("stale git locks", () => {
   /** A bare store holding `count` refs; `packed` of them packed, the rest loose. */
   async function seedRefs(count: number, packed = 0) {
     const gitDir = await mkdtemp(join(tmpdir(), "omp-undo-redo-packed-lock-"));
@@ -1188,11 +1190,11 @@ describe("stale packed-refs.lock", () => {
       expect(await deleteRefsBatched(git, refs)).toBe("failed");
       expect(counter.spawns).toBe(1);
       // A lock as young as a live pack-refs' is kept.
-      await removeStalePackedRefsLock(gitDir);
+      await removeStaleGitLocks(gitDir);
       await expect(stat(lock)).resolves.toBeDefined();
       const old = new Date(Date.now() - 31 * 60 * 1000);
       await utimes(lock, old, old);
-      await removeStalePackedRefsLock(gitDir);
+      await removeStaleGitLocks(gitDir);
       await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
       expect(await deleteRefsBatched(git, refs)).toBe("ok");
       expect(await remaining()).toEqual([]);
@@ -1200,6 +1202,36 @@ describe("stale packed-refs.lock", () => {
       await rmRetry(gitDir);
     }
   }, 30000);
+
+  it.each([
+    ["packed-refs.new", ["update-ref", "-d", "refs/omp-undo-redo/r0"]],
+    ["refs/omp-undo-redo/r0.lock", ["update-ref", "-d", "refs/omp-undo-redo/r0"]],
+    ["gc.pid.lock", ["gc", "-q"]],
+    ["objects/info/commit-graph.lock", ["gc", "-q"]],
+  ])(
+    "clears a leftover %s once it is old, which unblocks git %j",
+    async (name, blocked) => {
+      const { gitDir, git, remaining } = await seedRefs(1, 1);
+      try {
+        const lock = join(gitDir, name);
+        await writeFile(lock, "");
+        expect((await git(blocked)).code).not.toBe(0);
+        // As young as a live git's: kept.
+        await removeStaleGitLocks(gitDir);
+        await expect(stat(lock)).resolves.toBeDefined();
+        const old = new Date(Date.now() - 31 * 60 * 1000);
+        await utimes(lock, old, old);
+        await removeStaleGitLocks(gitDir);
+        await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+        // Only the lock went, not the ref.
+        expect(await remaining()).toEqual(["refs/omp-undo-redo/r0"]);
+        expect((await git(blocked)).code).toBe(0);
+      } finally {
+        await rmRetry(gitDir);
+      }
+    },
+    30000,
+  );
 
   it("still halves around a single ref's own lock", async () => {
     // `<ref>.lock'` also ends in `.lock'`: it must not skip the halving that

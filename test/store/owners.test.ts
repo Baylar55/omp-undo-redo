@@ -369,6 +369,39 @@ describe("checkpoint owner boundaries", () => {
     await rm(commonDir, { recursive: true, force: true });
   });
 
+  it("leaves no ref lock behind when another git holds packed-refs.lock", async () => {
+    // The deletion's timeout equalled git's own 1 s wait for packed-refs.lock,
+    // so git was killed holding `<ref>.lock`, which blocked that ref for good.
+    const { cwd, commonDir, git, repository } = await makeRepository();
+    const ownersDir = join(commonDir, "omp-undo-redo", "owners");
+    const ref = `refs/omp-undo-redo/v2/${ownerA}/${compactId}/before`;
+    const packedLock = join(commonDir, "packed-refs.lock");
+    try {
+      await mkdir(ownersDir, { recursive: true });
+      await writeFile(join(ownersDir, `${ownerA}.json`), lease(ownerA, hostA, 9999));
+      expect((await git(["update-ref", ref, "HEAD"])).code).toBe(0);
+      await writeFile(packedLock, "");
+      const registry = new CheckpointOwnerRegistry({
+        ownerId: ownerB,
+        hostIdentity: { id: hostA, persistent: true },
+        hostname: "test-host",
+        runtimeScope,
+        probePid: () => {
+          throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        },
+        shutdownWaitMs: 15_000,
+      });
+      expect(await registry.ensureInitialized(repository, git)).toBe("v2");
+      await registry.shutdown();
+      await expect(stat(join(commonDir, `${ref}.lock`))).rejects.toMatchObject({ code: "ENOENT" });
+      // Kept for the next launch, which can now delete it.
+      expect((await git(["show-ref", "--verify", ref])).code).toBe(0);
+      expect(await readFile(join(ownersDir, `${ownerA}.json`), "utf8")).toContain(ownerA);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
   it("reaps only v2 owner refs and preserves legacy and future versions", async () => {
     const { cwd, commonDir, git, repository } = await makeRepository();
     const ownersDir = join(commonDir, "omp-undo-redo", "owners");

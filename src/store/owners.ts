@@ -14,7 +14,11 @@ import type { HostIdentity } from "./host-identity.js";
 const CHECKPOINT_OWNER_REF_ROOT = "refs/omp-undo-redo/v2";
 const CHECKPOINT_OWNER_LEASE_SCHEMA = 1;
 const MAX_LEASE_BYTES = 64 * 1024;
-const CLEANUP_TIMEOUT_MS = 1_000;
+/** Well above the 1 s git itself waits for `packed-refs.lock`: a git killed
+ *  during that wait leaves behind the `<ref>.lock` files it already took. */
+const CLEANUP_TIMEOUT_MS = 10_000;
+/** The shutdown listing takes no lock and must fit SHUTDOWN_BUDGET_MS. */
+const SHUTDOWN_LIST_TIMEOUT_MS = 1_000;
 const MAX_CONCURRENT_OWNERS = 4;
 const DEFAULT_SHUTDOWN_WAIT_MS = 1_000;
 /** Live owners touch their lease this often; a "remote" lease (unprobeable:
@@ -422,7 +426,12 @@ export class CheckpointOwnerRegistry {
       await Promise.race([Promise.allSettled(scans), sleep(this.shutdownWaitMs)]);
     }
     for (const { repository, git } of this.initialized.values()) {
-      const refs = await enumerateOwnerRefs(git, repository, this.ownerId, CLEANUP_TIMEOUT_MS);
+      const refs = await enumerateOwnerRefs(
+        git,
+        repository,
+        this.ownerId,
+        SHUTDOWN_LIST_TIMEOUT_MS,
+      );
       if (!refs.ok || refs.refs.length !== 0) continue;
       await rm(leasePath(repository, this.ownerId), { force: true }).catch(() => undefined);
     }
