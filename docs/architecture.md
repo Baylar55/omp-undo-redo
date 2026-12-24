@@ -350,6 +350,10 @@ only draws a warning and exit 0, and its index entries are dropped or left stale
 records it as an unreadable directory marker, and restores pin the folder and every path under it
 the same way, in both directions, and report it as not restored.
 
+A nested repository is recorded as a gitlink, or a marker when it has no commit, never its files.
+Restores pin every path under one that either snapshot saw, so a turn that adds or removes its
+`.git` cannot make undo delete its files.
+
 Each capture copies into the store every snapshot object the user's `HEAD` does not reach (content
 of a reset or amended commit, a staged-then-dropped file, an old version a file was reverted to),
 and before every store gc the extension packs every snapshot object `HEAD` then does not reach into

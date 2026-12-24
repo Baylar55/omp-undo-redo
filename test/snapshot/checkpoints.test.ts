@@ -47,6 +47,7 @@ import {
 import {
   applyCheckPaths,
   pathsBeyondLinks,
+  nestedRepositoryPins,
   pathsOutsideSnapshots,
 } from "../../src/snapshot/restore-scope.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
@@ -3730,6 +3731,21 @@ describe("pathsOutsideSnapshots", () => {
     expect(await pins(["locked/a\uFFFDb"])).toBeNull();
     // Outside the pinned folders the patch carries raw bytes: no reason to refuse.
     expect(await pins(["other/a\uFFFDb"])).toEqual([]);
+  });
+});
+
+describe("nestedRepositoryPins", () => {
+  it("refuses a pin that is not UTF-8, which would leave the real file to the patch", () => {
+    const change = (path: string) => ({
+      sourceMode: "100644",
+      targetMode: "000000",
+      sourceSha: "a".repeat(40),
+      targetSha: "0".repeat(40),
+      status: "D",
+      path,
+    });
+    expect(nestedRepositoryPins([change("sub/a\uFFFDb")], ["sub"])).toBeNull();
+    expect(nestedRepositoryPins([change("other/a\uFFFDb")], ["sub"])).toEqual([]);
   });
 });
 

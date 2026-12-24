@@ -9,6 +9,7 @@ import {
   pathsOutsideSnapshots,
   RESTORE_TIMEOUT_MS,
   shieldIgnoredPaths,
+  nestedRepositoryPins,
   pinnedTree,
   treeChanges,
   isApplied,
@@ -78,6 +79,7 @@ export async function applyCheckpoint(
     sourceHash,
     targetHash,
     [...unreadablePins, ...keptPins],
+    nestedRepositories,
     ownedPaths,
     config,
     checkOnly,
@@ -272,12 +274,13 @@ async function caseTwinCreations(
  *  user re-indented and silently writes the old whitespace back over them.
  *  `config`: `-c` args for every command that reads or writes
  *  worktree files (see `applyCheckpoint`). `pins`: `--index-info -z` entries
- *  applied over `targetHash`. */
+ *  applied over `targetHash`, as are those of `nestedRepositoryPins`. */
 async function applyPatch(
   git: GitRunner,
   sourceHash: string,
   targetHash: string,
   pins: readonly string[],
+  nestedRepositories: readonly string[],
   ownedPaths: readonly string[],
   config: readonly string[],
   checkOnly: boolean,
@@ -303,10 +306,12 @@ async function applyPatch(
       tempDirectory,
     );
     if (!ignoredPins) return "failed";
+    const nestedPins = nestedRepositoryPins(targetChanges, nestedRepositories);
+    if (!nestedPins) return "failed";
     const effectiveTarget = await pinnedTree(
       git,
       targetHash,
-      [...ignoredPins, ...pins],
+      [...ignoredPins, ...pins, ...nestedPins],
       tempDirectory,
     );
     if (!effectiveTarget) return "failed";

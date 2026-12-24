@@ -389,13 +389,20 @@ describe("session-only lifecycle fallback", () => {
       await git(path, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]);
     }
 
-    /** One turn that edits `top.txt` and `<nested>/inner.txt`, then `/undo`. */
-    async function undoTurn(cwd: string, nested: string, sessionId: string): Promise<TestContext> {
+    /** One turn that runs `during` and edits `top.txt` and
+     *  `<nested>/inner.txt`, then `/undo` and `/redo`. */
+    async function undoTurn(
+      cwd: string,
+      nested: string,
+      sessionId: string,
+      during?: () => Promise<unknown>,
+    ): Promise<TestContext> {
       const pi = new FakeExtensionApi();
       ompUndoRedo(pi as never);
       const ctx = context(cwd, sessionId);
       await pi.emit("session_start", ctx);
       await pi.emit("before_agent_start", ctx);
+      await during?.();
       await writeFile(join(cwd, "top.txt"), "turn\n");
       await writeFile(join(cwd, nested, "inner.txt"), "turn\n");
       ctx.leaf = "turn";
@@ -409,6 +416,7 @@ describe("session-only lifecycle fallback", () => {
       expect(await readFile(join(cwd, nested, "inner.txt"), "utf8")).toBe("turn\n");
       await pi.runCommand("redo", ctx);
       expect(await readFile(join(cwd, "top.txt"), "utf8")).toBe("turn\n");
+      expect(await readFile(join(cwd, nested, "inner.txt"), "utf8")).toBe("turn\n");
       return ctx;
     }
 
@@ -456,7 +464,52 @@ describe("session-only lifecycle fallback", () => {
           await rmRetry(cwd);
         }
       });
+
+      it(`keeps the files of a ${commit ? "committed" : "commitless"} nested repository whose .git the turn removed`, async () => {
+        const cwd = await makeRepository("omp-undo-redo-nested-removed-");
+        try {
+          await writeFile(join(cwd, "top.txt"), "base\n");
+          await nestedRepository(join(cwd, "app"), commit);
+
+          const ctx = await undoTurn(cwd, "app", `nested-removed-${commit}`, async () => {
+            await rmRetry(join(cwd, "app", ".git"));
+            // Shares the folder's name as a prefix, but is not inside it.
+            await writeFile(join(cwd, "app-new.txt"), "turn\n");
+          });
+          for (const { message } of ctx.ui.notifications.slice(-2)) {
+            expect(message).toContain(`${NOT_RESTORED}: app.`);
+            expect(message).toContain("Restored files: app-new.txt, top.txt.");
+          }
+        } finally {
+          await rmRetry(cwd);
+        }
+      });
     }
+
+    it("keeps the files of a folder the turn made a nested repository", async () => {
+      const cwd = await makeRepository("omp-undo-redo-nested-added-");
+      try {
+        await writeFile(join(cwd, "top.txt"), "base\n");
+        await git(cwd, ["add", "top.txt"]);
+        await git(cwd, ["commit", "-qm", "top"]);
+        await mkdir(join(cwd, "app"));
+        await writeFile(join(cwd, "app", "inner.txt"), "base\n");
+
+        const ctx = await undoTurn(cwd, "app", "nested-added", async () => {
+          await nestedRepository(join(cwd, "app"), true);
+          // A new HEAD tree makes the turn's last snapshot start from a fresh
+          // index, which records the folder as a gitlink.
+          await writeFile(join(cwd, "top.txt"), "turn\n");
+          await git(cwd, ["commit", "-qam", "turn"]);
+        });
+        for (const { message } of ctx.ui.notifications.slice(-2)) {
+          expect(message).toContain(`${NOT_RESTORED}: app.`);
+          expect(message).toContain("Restored files: top.txt.");
+        }
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
   });
 
   it("binds separate git runners to linked worktrees of the same repository", async () => {

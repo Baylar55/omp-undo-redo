@@ -25,6 +25,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - `/undo` and `/redo` could freeze for up to 25 s after a turn; they now wait at most 3 s and otherwise say the turn is still being finalized.
 - `/undo` and `/redo` could report success while a file they should have deleted was still there, usually on Windows because another program had it open.
 - Linux/macOS: `/undo` could delete an ignored file such as `.env` if Git was killed while checking the ignore rules.
+- `/undo` deleted a nested Git repository's files if the turn had removed its `.git`; files in a folder that was a nested repository before or after the turn are now left as they are.
 - Undoing a turn that replaced a folder with a symlink, or redoing one that replaced a symlink with a folder, was refused.
 - A Git error during `/undo` or `/redo` could be reported as "Worktree changed" on a clean worktree.
 - Linux/macOS: a git command stopped by a timeout left its child processes running.

@@ -505,6 +505,29 @@ export async function treeChanges(
   return records;
 }
 
+/** `--index-info -z` entries pinning every path of `changes` under one of
+ *  `repositories` to its source entry (a removal when the source has none).
+ *  A turn that adds or removes a folder's `.git` leaves its files in one
+ *  snapshot only, so a file the other one lacks may have been there all along:
+ *  deleting it would destroy it, creating it collides with it. Null when a
+ *  path to pin is not UTF-8 (see `pathsOutsideSnapshots`). */
+export function nestedRepositoryPins(
+  changes: readonly TreeChange[],
+  repositories: readonly string[],
+): string[] | null {
+  const prefixes = repositories.map((path) => `${path}/`);
+  const pins: string[] = [];
+  for (const { sourceMode, sourceSha, path } of changes) {
+    if (!prefixes.some((prefix) => path.startsWith(prefix))) continue;
+    if (path.includes("\uFFFD")) {
+      debugLog({ event: "restore-pin-not-utf8", path });
+      return null;
+    }
+    pins.push(`${sourceMode} ${sourceSha}\t${path}\0`);
+  }
+  return pins;
+}
+
 /** A record git apply touches: it leaves gitlinks alone and
  *  `pathsOutsideSnapshots` reports them. */
 export const isApplied = (change: TreeChange) =>
