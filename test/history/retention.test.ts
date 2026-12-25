@@ -476,6 +476,46 @@ describe("expireGitSessionHistories", () => {
     await expect(stat(markerPath)).rejects.toThrow();
   });
 
+  // How long a marker nobody beats protects its session: the retention, within
+  // 30 minutes and 24 hours.
+  it.each([
+    { retentionDays: 0.1, markerMinutes: 180, kept: false },
+    { retentionDays: 0.1, markerMinutes: 120, kept: true },
+    { retentionDays: 0.001, markerMinutes: 40, kept: false },
+    { retentionDays: 0.001, markerMinutes: 20, kept: true },
+    { retentionDays: 2, markerMinutes: 23 * 60, kept: true },
+    { retentionDays: 2, markerMinutes: 25 * 60, kept: false },
+  ])(
+    "retention of $retentionDays days, marker $markerMinutes min old: kept = $kept",
+    async ({ retentionDays, markerMinutes, kept }) => {
+      const storeDir = await temporaryDirectory("git-expire-short-");
+      const repository: GitRepository = {
+        worktree: storeDir,
+        gitDir: storeDir,
+        commonDir: storeDir,
+        storeDir,
+      };
+      const historyFile = historyPath(repository, "closed-session");
+      const historyDir = join(storeDir, "omp-undo-redo", "history");
+      await mkdir(historyDir, { recursive: true });
+      const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+      await writeFile(historyFile, JSON.stringify({ lastAccessedAt: threeDaysAgo }));
+      const markerPath = join(historyDir, `.active.${sessionHash("closed-session")}`);
+      await writeFile(markerPath, "");
+      const beat = Date.now() / 1000 - markerMinutes * 60;
+      await utimes(markerPath, beat, beat);
+      const git: GitRunner = async () => ({ stdout: "", stderr: "", code: 0 });
+
+      await expireGitSessionHistories(repository, git, retentionDays, new Set());
+
+      const left = await stat(historyFile).then(
+        () => true,
+        () => false,
+      );
+      expect(left).toBe(kept);
+    },
+  );
+
   for (const owner of ["live", "dead"] as const) {
     it(`${owner === "live" ? "keeps" : "expires"} a stale-marker session whose owner pid is ${owner}`, async (ctx) => {
       const runtimeScope = await localRuntimeScope();

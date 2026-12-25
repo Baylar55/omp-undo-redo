@@ -1,7 +1,7 @@
 import { readdir, readFile, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { writeJsonAtomic } from "../infra/fs.js";
-import { pruneStaleHeartbeats, sessionHeartbeatIsFresh } from "./liveness.js";
+import { heartbeatTtlMs, pruneStaleHeartbeats, sessionHeartbeatIsFresh } from "./liveness.js";
 import { pruneExpiredTombstones } from "./tombstones.js";
 import type { ExpirationTombstone, GitRepository, GitRunner } from "../types.js";
 import { parseRefLines, type RefSpec } from "../infra/git-parse.js";
@@ -128,6 +128,9 @@ export async function expireGitSessionHistories(
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
   const getActive = () =>
     typeof activeSessionHashes === "function" ? activeSessionHashes() : activeSessionHashes;
+  const ttlMs = heartbeatTtlMs(retentionDays);
+  const heartbeatIsFresh = (sessionHash: string) =>
+    sessionHeartbeatIsFresh(dir, sessionHash, ttlMs);
   for (const file of files) {
     if (!file.endsWith(".json") || file.endsWith(".expired.json") || file.startsWith(".")) continue;
     const sessionHash = file.slice(0, -5);
@@ -148,7 +151,7 @@ export async function expireGitSessionHistories(
       .catch(() => false);
     if (tombstoned) {
       if (getActive().has(sessionHash)) continue;
-      if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;
+      if (await heartbeatIsFresh(sessionHash)) continue;
       const stillTombstoned = await stat(existingTombstone)
         .then(() => true)
         .catch(() => false);
@@ -159,7 +162,7 @@ export async function expireGitSessionHistories(
     if (getActive().has(sessionHash)) continue;
     // Cross-process liveness: another process may hold this session open
     // without this process knowing. A fresh heartbeat protects it here.
-    if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;
+    if (await heartbeatIsFresh(sessionHash)) continue;
 
     // Unparseable, non-object, undated, or future-dated metadata (written while
     // the clock ran ahead) ages by file mtime so a corrupt file cannot pin its
@@ -197,7 +200,7 @@ export async function expireGitSessionHistories(
     if (getActive().has(sessionHash)) continue;
     // And re-check the cross-process heartbeat, which a concurrent resume in
     // another process may have touched while the timestamp was being read.
-    if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;
+    if (await heartbeatIsFresh(sessionHash)) continue;
 
     // Unusable listing: leave the session for a later sweep.
     if (refsBySession === null) continue;
@@ -234,7 +237,7 @@ export async function expireGitSessionHistories(
       // until real time passes it; commit dates cannot be reset like mtimes.
       // Upgrade if fast clocks prove common: age such sets from first sighting.
       if (!(await refsAreOlderThan(git, repository, refs, cutoff))) continue;
-      if (await sessionHeartbeatIsFresh(dir, sessionHash)) continue;
+      if (await heartbeatIsFresh(sessionHash)) continue;
       const jsonAppeared = await stat(join(dir, `${sessionHash}.json`))
         .then(() => true)
         .catch(() => false);
@@ -243,9 +246,7 @@ export async function expireGitSessionHistories(
     }
   }
 
-  await pruneExpiredTombstones(dir, retentionDays, getActive, (hash) =>
-    sessionHeartbeatIsFresh(dir, hash),
-  );
+  await pruneExpiredTombstones(dir, retentionDays, getActive, heartbeatIsFresh);
   return refsRemoved;
 }
 
