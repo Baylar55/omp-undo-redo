@@ -39,10 +39,7 @@ export function privateRepositoryPath(storeRoot: string, cwd: string): string {
 }
 
 /** Config keys each store kind writes last, so either one proves setup ran. */
-const SETUP_MARKERS: ReadonlyArray<readonly [section: string, key: string]> = [
-  ["core", "worktree"],
-  ["omp-undo-redo", "commondir"],
-];
+const SETUP_MARKERS = ["core.worktree", "omp-undo-redo.commondir"];
 
 /** `gitDir`'s config file as `section.key` → value, read without a git
  *  process: empty when the file is missing, null when it cannot be read.
@@ -76,7 +73,7 @@ export async function readStoreConfig(gitDir: string): Promise<Map<string, strin
  *  cannot be read. */
 export async function setupFinished(gitDir: string): Promise<boolean | null> {
   const config = await readStoreConfig(gitDir);
-  return config && SETUP_MARKERS.some(([section, key]) => config.has(`${section}.${key}`));
+  return config && SETUP_MARKERS.some((key) => config.has(key));
 }
 
 /** Whether a store holds any ref, loose or packed. Errors other than ENOENT
@@ -154,12 +151,12 @@ export async function setUpStore(
   gitDir: string,
   init: () => Promise<boolean>,
   configure: () => Promise<boolean>,
-  onDone?: () => Promise<unknown>,
+  onDone: () => Promise<unknown>,
 ): Promise<boolean> {
   const first = await setupState(gitDir);
   if (first === "busy") return true;
   if (first === "done") {
-    await onDone?.();
+    await onDone();
     return true;
   }
   let state: "new" | "init" | "config" = first;

@@ -36,10 +36,7 @@ function beginFinalizeTurn(
   // boundary would convert file checkpoints that are not yet recorded).
   const previousFinalize = state.finalize;
   const ready = previousFinalize ? previousFinalize.then(() => turn.captured) : turn.captured;
-  let handlerRelease!: () => void;
-  const handlerDone = new Promise<void>((resolve) => {
-    handlerRelease = resolve;
-  });
+  const { promise: handlerDone, resolve: handlerRelease } = Promise.withResolvers<void>();
   const work = (async () => {
     try {
       if (await timedOutAfter(ready, services.captureDeadlineMs)) {
@@ -55,12 +52,8 @@ function beginFinalizeTurn(
   })();
   // Undo/redo wait on this; it stays registered across a deferred
   // continuation so the commands cannot slip in before the turn is recorded.
-  const tracked = work.then(
-    () => undefined,
-    // Best-effort diagnostics only: the tracked promise must stay
-    // never-rejecting for awaiting undo/redo handlers.
-    (error) => reportFailure("finalize failed", error),
-  );
+  // An error is only reported: the awaiting handlers rely on this never rejecting.
+  const tracked = work.catch((error: unknown) => reportFailure("finalize failed", error));
   state.finalize = tracked;
   // A slow after-snapshot must not hold the handler past the host cap. The
   // early return is the same state as the deferred path above: the work

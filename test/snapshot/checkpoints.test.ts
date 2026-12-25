@@ -37,12 +37,11 @@ import type {
   TurnCheckpoint,
 } from "../../src/types.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
-import { gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
+import { defaultPool, gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
 import { checkpointNamespace } from "../../src/infra/paths.js";
 import { storeEnv } from "../../src/store/git-store.js";
 import { HISTORY_REF_ROOT, releaseRefs } from "../../src/store/refs.js";
 import { resolveRepository } from "../../src/store/discovery.js";
-import { defaultPool, releasePersistentSnapshotIndices } from "../../src/snapshot/index-leases.js";
 import {
   releaseCheckpoint,
   releasePendingCheckpoint,
@@ -58,6 +57,8 @@ import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { historyDirectory } from "../../src/history/layout.js";
 
 const execFileAsync = promisify(execFile);
+const releasePersistentSnapshotIndices =
+  defaultPool.releasePersistentSnapshotIndices.bind(defaultPool);
 
 function reader(entries: SessionEntryLike[], leafId: string | null): SessionReader {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));

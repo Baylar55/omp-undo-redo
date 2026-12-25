@@ -3,9 +3,10 @@ import { mkdir, readFile, readdir, rm, stat, utimes } from "node:fs/promises";
 import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { GitRepository, GitRunner, GitCommandResult, OwnershipMode } from "../types.js";
+import type { GitRepository, GitRunner, OwnershipMode } from "../types.js";
 import { parseRefLines } from "../infra/git-parse.js";
 import type { RefSpec } from "../infra/git-parse.js";
+import { invoke } from "../infra/git-runner.js";
 import { renameWithRetry, writeExclusive } from "../infra/fs.js";
 import { deleteRefsBatched, markGcPending } from "./refs.js";
 import { isCanonicalUuid } from "./host-identity.js";
@@ -29,7 +30,6 @@ const REMOTE_LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const CHECKPOINT_ID_PATTERN = /^[0-9a-f]{16}$/;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const RUNTIME_SCOPE_PATTERN = /^[0-9a-f]{64}$/;
 
 export interface ParsedCheckpointRef {
   ownerId: string;
@@ -91,10 +91,6 @@ export function parseCheckpointOwnerRef(ref: string): ParsedCheckpointRef | null
   return { ownerId, checkpointId, phase };
 }
 
-function ownerCheckpointPrefix(ownerId: string): string | null {
-  return isCanonicalUuid(ownerId) ? `${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/` : null;
-}
-
 export function parseCheckpointOwnerLease(
   filename: string,
   contents: string,
@@ -116,8 +112,6 @@ export function parseCheckpointOwnerLease(
   if (
     record.schemaVersion !== CHECKPOINT_OWNER_LEASE_SCHEMA ||
     record.ownerId !== filenameOwner ||
-    typeof record.ownerId !== "string" ||
-    !isCanonicalUuid(record.ownerId) ||
     typeof record.hostId !== "string" ||
     !isCanonicalUuid(record.hostId) ||
     typeof record.hostname !== "string" ||
@@ -127,7 +121,7 @@ export function parseCheckpointOwnerLease(
     !Number.isSafeInteger(record.pid) ||
     record.pid <= 0 ||
     typeof record.runtimeScope !== "string" ||
-    !RUNTIME_SCOPE_PATTERN.test(record.runtimeScope) ||
+    !SHA256_PATTERN.test(record.runtimeScope) ||
     typeof record.startedAt !== "string" ||
     !Number.isFinite(Date.parse(record.startedAt))
   ) {
@@ -213,33 +207,29 @@ async function publishLease(
   }
 }
 
+/** Null when git fails or lists anything but `ownerId`'s checkpoint refs. */
 async function enumerateOwnerRefs(
   git: GitRunner,
   repository: GitRepository,
   ownerId: string,
   timeoutMs: number,
-): Promise<{ ok: true; refs: RefSpec[] } | { ok: false }> {
-  const prefix = ownerCheckpointPrefix(ownerId);
-  if (!prefix) return { ok: false };
-  let result: GitCommandResult;
-  try {
-    result = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
-      env: { GIT_DIR: repository.storeDir },
-      timeoutMs,
-    });
-  } catch {
-    return { ok: false };
-  }
-  if (result.error || result.code !== 0) return { ok: false };
+): Promise<RefSpec[] | null> {
+  const prefix = `${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/`;
+  const result = await invoke(
+    git,
+    ["for-each-ref", "--format=%(refname)%00%(objectname)", prefix],
+    { env: { GIT_DIR: repository.storeDir }, timeoutMs },
+  );
+  if (result.error || result.code !== 0) return null;
   const refs = parseRefLines(result.stdout);
-  if (!refs) return { ok: false };
+  if (!refs) return null;
   for (const { ref, expectedHash } of refs) {
     const parsed = parseCheckpointOwnerRef(ref);
     if (!parsed || parsed.ownerId !== ownerId || !OBJECT_ID_PATTERN.test(expectedHash)) {
-      return { ok: false };
+      return null;
     }
   }
-  return { ok: true, refs };
+  return refs;
 }
 
 async function cleanupStaleOwner(
@@ -249,15 +239,15 @@ async function cleanupStaleOwner(
   timeoutMs: number,
 ): Promise<void> {
   const first = await enumerateOwnerRefs(git, repository, ownerId, timeoutMs);
-  if (!first.ok) return;
-  if (first.refs.length > 0) await markGcPending(repository.storeDir);
-  const deletion = await deleteRefsBatched(git, first.refs, {
+  if (!first) return;
+  if (first.length > 0) await markGcPending(repository.storeDir);
+  const deletion = await deleteRefsBatched(git, first, {
     env: { GIT_DIR: repository.storeDir },
     timeoutMs,
   });
   if (deletion === "timeout") return;
   const second = await enumerateOwnerRefs(git, repository, ownerId, timeoutMs);
-  if (!second.ok || second.refs.length !== 0) return;
+  if (second?.length !== 0) return;
   await rm(leasePath(repository, ownerId), { force: true }).catch(() => undefined);
 }
 
@@ -382,7 +372,7 @@ export class CheckpointOwnerRegistry {
       () => null,
     );
     if (!entries) return;
-    const candidates: Array<{ ownerId: string }> = [];
+    const candidates: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const filePath = join(leaseDirectory(repository), entry.name);
@@ -404,13 +394,12 @@ export class CheckpointOwnerRegistry {
         (classification === "remote" &&
           this.now().getTime() - metadata.mtimeMs >= REMOTE_LEASE_TTL_MS)
       )
-        candidates.push({ ownerId: lease.ownerId });
+        candidates.push(lease.ownerId);
     }
     let next = 0;
     const worker = async () => {
       while (next < candidates.length) {
-        const candidate = candidates[next++];
-        await cleanupStaleOwner(git, repository, candidate.ownerId, CLEANUP_TIMEOUT_MS);
+        await cleanupStaleOwner(git, repository, candidates[next++], CLEANUP_TIMEOUT_MS);
       }
     };
     await Promise.all(
@@ -432,7 +421,7 @@ export class CheckpointOwnerRegistry {
         this.ownerId,
         SHUTDOWN_LIST_TIMEOUT_MS,
       );
-      if (!refs.ok || refs.refs.length !== 0) continue;
+      if (refs?.length !== 0) continue;
       await rm(leasePath(repository, this.ownerId), { force: true }).catch(() => undefined);
     }
     this.initialized.clear();

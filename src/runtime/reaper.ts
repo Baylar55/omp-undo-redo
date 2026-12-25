@@ -10,7 +10,7 @@ export const RUNTIME_SCHEMA = 1;
 
 export const RUNTIME_PROTOCOL = "omp-undo-redo/runtime";
 
-export const STALE_RUNTIME_MS = 24 * 60 * 60 * 1_000;
+const STALE_RUNTIME_MS = 24 * 60 * 60 * 1_000;
 
 /** A runtime directory is reapable only when both its marker timestamp and its
  *  own mtime are older than the stale window. An unreadable mtime counts as

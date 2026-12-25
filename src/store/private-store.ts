@@ -88,8 +88,8 @@ export function refusedPrivateWorkspace(canonical: string): boolean {
   if (dirname(canonical) === canonical) return true;
   const home = homedir();
   if (home) {
+    // "" for the home directory itself.
     const below = relative(canonical, canonicalCwd(home));
-    if (below === "") return true;
     if (below !== ".." && !below.startsWith(`..${sep}`) && !isAbsolute(below)) return true;
   }
   const temps =

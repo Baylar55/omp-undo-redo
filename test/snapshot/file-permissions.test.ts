@@ -3,10 +3,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import type { GitRunner } from "../../src/types.js";
-import { makeRepository, rmRetry, snapshotEnv } from "../helpers/index.js";
+import { defaultPool, makeRepository, rmRetry, snapshotEnv } from "../helpers/index.js";
 
 const posix = process.platform !== "win32";
 // Windows keeps only the write bit.

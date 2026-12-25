@@ -28,7 +28,7 @@ export type StoredGitCheckpoint = Omit<GitCheckpoint, "repository">;
 
 /** A session row as stored: a newer version may have written a reason this
  *  version does not know, so it is any string until `load()` maps it. */
-export type StoredSessionCheckpoint = Omit<SessionOnlyCheckpoint, "reason"> & { reason: string };
+type StoredSessionCheckpoint = Omit<SessionOnlyCheckpoint, "reason"> & { reason: string };
 
 export type StoredCheckpoint = StoredSessionCheckpoint | StoredGitCheckpoint;
 

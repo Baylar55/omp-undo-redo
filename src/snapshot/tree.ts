@@ -571,7 +571,7 @@ export async function createSnapshotCommit(
     if (!treeHash) return { reason: "snapshot_failed" };
     const commit = await createCommitForTree(git, treeHash, message, outside, rules, findMovedOut);
     if (!("hash" in commit)) return commit;
-    if (retainIndex && (seeded.status === "seeded" || seeded.status === "empty")) {
+    if (retainIndex) {
       const snapshotIndexLease: SnapshotIndexLease =
         seeded.status === "seeded"
           ? { directory: tempDirectory, indexPath, baseTree: seeded.headTree }

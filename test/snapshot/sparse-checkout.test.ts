@@ -4,11 +4,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { snapshotRunnerEnv } from "../../src/store/git-store.js";
 import type { GitCheckpoint, GitRepository, GitRunner } from "../../src/types.js";
-import { git, gitRepository, makeRepository, rmRetry } from "../helpers/index.js";
+import { defaultPool, git, gitRepository, makeRepository, rmRetry } from "../helpers/index.js";
 
 const version = await git(tmpdir(), ["version"]);
 const [major, minor] = version.match(/\d+/g)!.map(Number) as [number, number];

@@ -6,7 +6,6 @@ import type {
   GitRepository,
   GitRunner,
   PendingGitCheckpoint,
-  SnapshotIndexLease,
 } from "../types.js";
 import { run } from "../infra/git-runner.js";
 import { storeEnv, boundStore, ownedPathsInWorktree } from "../store/git-store.js";
@@ -64,33 +63,23 @@ export async function prepareBeforeTurn(
     : "legacy";
   const checkpointId = newCheckpointId();
   const indexKey = persistentIndexKey(repository, sessionId);
-  const priorLease = pool.checkOutIdleLease(indexKey);
+  let lease = pool.checkOutIdleLease(indexKey);
   const ownedPaths = ownedPathsInWorktree(repository);
-  let snapshot: SnapshotResult;
-  let lease: SnapshotIndexLease | undefined;
-  if (priorLease) {
-    const reused = await createSnapshotCommitFromLease(
+  let snapshot: SnapshotResult | undefined;
+  if (lease) {
+    snapshot = await createSnapshotCommitFromLease(
       git,
-      priorLease,
+      lease,
       "omp-undo-redo: before turn",
       repository.gitDir,
       ownedPaths,
     );
-    if ("hash" in reused) {
-      snapshot = reused;
-      lease = priorLease;
-    } else {
-      await pool.releaseSnapshotIndexLease(priorLease);
-      snapshot = await createSnapshotCommit(
-        git,
-        "omp-undo-redo: before turn",
-        true,
-        repository.gitDir,
-        ownedPaths,
-      );
-      if ("hash" in snapshot) lease = snapshot.snapshotIndexLease;
+    if (!("hash" in snapshot)) {
+      await pool.releaseSnapshotIndexLease(lease);
+      snapshot = undefined;
     }
-  } else {
+  }
+  if (!snapshot) {
     snapshot = await createSnapshotCommit(
       git,
       "omp-undo-redo: before turn",
@@ -98,7 +87,7 @@ export async function prepareBeforeTurn(
       repository.gitDir,
       ownedPaths,
     );
-    if ("hash" in snapshot) lease = snapshot.snapshotIndexLease;
+    lease = "hash" in snapshot ? snapshot.snapshotIndexLease : undefined;
   }
   if (lease) pool.markLeaseInUse(lease, indexKey);
   if (!("hash" in snapshot)) {

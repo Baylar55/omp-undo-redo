@@ -10,7 +10,7 @@ import { canonicalCwd, storeRootDirectory } from "../infra/paths.js";
 import { ensureGitSnapshotStore, snapshotRunnerEnv } from "./git-store.js";
 import { resolveRepository } from "./discovery.js";
 
-export type SessionOnlyReason =
+type SessionOnlyReason =
   | "git_unavailable"
   | "repository_unresolvable"
   | "private_repository_unavailable"
@@ -25,11 +25,10 @@ export function defaultGitRunnerFactory(cwd: string, env?: Record<string, string
   return createGitRunner(cwd, { env });
 }
 
-/** Per-controller snapshot-store state: a ready entry carries the repository
- *  and the store-bound runner, with `ready` resolving true once init
- *  completes; a `failure` entry records a failed Private-Git init so session
- *  fallback is reused without retrying. Keyed by canonical cwd (private) or
- *  worktree (git mode). */
+/** One workspace's snapshot store: `ready` resolves true once setup filled in
+ *  the repository and its store-bound runner, false when setup failed; such an
+ *  entry is dropped, so the next resolution tries again. Keyed by canonical
+ *  cwd (private) or worktree (git mode). */
 export type PrivateRepoEntry = {
   repository?: GitRepository;
   git?: GitRunner;
@@ -41,11 +40,7 @@ function startPrivateRepo(
   gitRunnerFactory: CwdGitRunnerFactory,
 ): PrivateRepoEntry {
   const storeRoot = storeRootDirectory();
-  const entry: PrivateRepoEntry = {
-    repository: undefined,
-    git: undefined,
-    ready: Promise.resolve(false),
-  };
+  const entry: PrivateRepoEntry = { ready: Promise.resolve(false) };
   entry.ready = (async (): Promise<boolean> => {
     try {
       const repository = await ensurePrivateGitRepository(gitRunnerFactory, canonical, storeRoot);

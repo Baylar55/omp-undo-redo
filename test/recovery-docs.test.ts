@@ -8,12 +8,11 @@ import { describe, expect, it } from "vitest";
 import { createGitRunner } from "../src/infra/git-runner.js";
 import { storeRootDirectory } from "../src/infra/paths.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../src/snapshot/capture.js";
-import { defaultPool } from "../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../src/snapshot/restore.js";
 import { snapshotRunnerEnv } from "../src/store/git-store.js";
 import { ensurePrivateGitRepository } from "../src/store/private-store.js";
 import type { GitRepository, GitRunner } from "../src/types.js";
-import { git, gitRepository, makeRepository, rmRetry } from "./helpers/index.js";
+import { defaultPool, git, gitRepository, makeRepository, rmRetry } from "./helpers/index.js";
 
 const execFileAsync = promisify(execFile);
 

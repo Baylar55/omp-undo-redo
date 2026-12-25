@@ -201,13 +201,12 @@ async function runGit(
       detached: process.platform !== "win32",
     });
   } catch (error) {
-    resolve({
+    return {
       stdout: "",
       stderr: error instanceof Error ? error.message : "",
       code: 1,
       error: "unavailable",
-    });
-    return promise;
+    };
   }
 
   let stdout = "";
@@ -219,16 +218,11 @@ async function runGit(
   let deadlineTimer: NodeJS.Timeout | undefined;
   let graceTimer: NodeJS.Timeout | undefined;
 
-  const clearTimers = () => {
-    if (deadlineTimer) clearTimeout(deadlineTimer);
-    if (graceTimer) clearTimeout(graceTimer);
-    deadlineTimer = undefined;
-    graceTimer = undefined;
-  };
   const settle = (result: GitCommandResult) => {
     if (settled) return;
     settled = true;
-    clearTimers();
+    clearTimeout(deadlineTimer);
+    clearTimeout(graceTimer);
     resolve(timedOut ? { ...result, error: "timeout" } : result);
   };
   /** Destroying the pipes lets Node emit `close` even when a descendant that
@@ -293,7 +287,7 @@ async function runGit(
       stdout,
       stderr: `${stderr}${error.message}`,
       code: 1,
-      error: timedOut ? "timeout" : "unavailable",
+      error: "unavailable",
     });
   });
   child.once("exit", () => {

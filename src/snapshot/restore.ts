@@ -128,7 +128,6 @@ async function rollbackPartialApply(
   directory: string,
   config: readonly string[],
 ): Promise<void> {
-  const timeoutMs = RESTORE_TIMEOUT_MS;
   const restore: string[] = [];
   const remove: string[] = [];
   const written = new Map<string, string>();
@@ -181,7 +180,7 @@ async function rollbackPartialApply(
   await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
     env,
     stdin: restore.map((path) => `${path}\0`).join(""),
-    timeoutMs,
+    timeoutMs: RESTORE_TIMEOUT_MS,
   });
 }
 

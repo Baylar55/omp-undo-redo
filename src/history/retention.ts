@@ -90,17 +90,13 @@ async function deleteHistoryRefs(
   repository: GitRepository,
   refs: readonly RefSpec[],
 ): Promise<boolean> {
-  try {
-    await markGcPending(repository.storeDir);
-    const commands = refs.map(({ ref, expectedHash }) => `delete ${ref} ${expectedHash}`);
-    const result = await git(["update-ref", "--stdin"], {
-      env: { GIT_DIR: repository.storeDir },
-      stdin: `${commands.join("\n")}\n`,
-    });
-    return result.code === 0 && !result.error;
-  } catch {
-    return false;
-  }
+  await markGcPending(repository.storeDir);
+  const commands = refs.map(({ ref, expectedHash }) => `delete ${ref} ${expectedHash}`);
+  const result = await invoke(git, ["update-ref", "--stdin"], {
+    env: { GIT_DIR: repository.storeDir },
+    stdin: `${commands.join("\n")}\n`,
+  });
+  return result.code === 0 && !result.error;
 }
 
 /** Expires dormant session histories. Returns how many sessions had refs

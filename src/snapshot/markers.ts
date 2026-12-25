@@ -52,7 +52,7 @@ export function autocrlfOffConfig(setting: "true" | "input" | "false"): string[]
  *  later `info/exclude` wins as in git). Neither file lives in the tree, and a
  *  turn can edit either: restores check paths against the recorded rules
  *  (`recordedExcludeRules`), not just today's. Absent when there were none. */
-export const EXCLUDE_RULES_LINE = "Exclude rules: ";
+const EXCLUDE_RULES_LINE = "Exclude rules: ";
 
 const UTF8_BOM = "\xEF\xBB\xBF";
 

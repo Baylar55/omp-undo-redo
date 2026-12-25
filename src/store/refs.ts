@@ -156,7 +156,7 @@ export async function releaseRefs(
     if (list) list.push(ref);
     else grouped.set(ref.repository.storeDir, [ref]);
   }
-  const results = await Promise.allSettled(
+  const results = await Promise.all(
     [...grouped.values()].map(async (groupedRefs) => {
       // Each group has at least one ref, so the head carries the repository.
       const { repository } = groupedRefs[0];
@@ -173,5 +173,5 @@ export async function releaseRefs(
       }
     }),
   );
-  return results.every((result) => result.status === "fulfilled" && result.value);
+  return results.every(Boolean);
 }

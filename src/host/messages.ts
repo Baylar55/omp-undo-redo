@@ -50,7 +50,7 @@ export const VERBS: Record<ActionId, NavigationVerbs> = {
 
 const LISTED_PATHS = 5;
 
-export function listed(paths: readonly string[]): string {
+function listed(paths: readonly string[]): string {
   const more = paths.length - LISTED_PATHS;
   return `${paths.slice(0, LISTED_PATHS).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
 }

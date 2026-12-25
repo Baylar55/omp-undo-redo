@@ -18,9 +18,8 @@ const PRIVATE_GC_TIMEOUT_MS = 15 * 60 * 1000;
  *  shutdown). A store is shared by every OMP process in the same workspace
  *  (Private-Git: keyed only by sha256(cwd); Git mode: by the repository), and
  *  another process may be mid-capture, writing objects no ref reaches yet.
- *  `--prune=now` would delete them; the in-process `pendingCaptures` check
- *  cannot see other processes. Expired objects are days old, so an hour
- *  loses nothing. */
+ *  `--prune=now` would delete them, and no in-process check can see other
+ *  processes. Expired objects are days old, so an hour loses nothing. */
 const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
 
 /** `-c` args for the gc of a partial clone's store, whose snapshots name files
@@ -294,7 +293,7 @@ export class GcQueue {
       // The current capture's git work is done (this runs after its
       // snapshot); only defer when another session's capture is still
       // mid-flight, to avoid repacking under it. The counter reset
-      // below prevents gc runs from stacking.
+      // above prevents gc runs from stacking.
       if (!othersInFlight) return true;
       this.capturesSinceGc.set(key, PRIVATE_GC_AFTER_CAPTURES - 1);
       return false;

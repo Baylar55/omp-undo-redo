@@ -87,10 +87,7 @@ export class SessionNavigation {
    *  work still queued would persist the emptied state, deleting the file. */
   private async persistState(): Promise<boolean> {
     if (this.isSuspended) return false;
-    return this.stateChanged({
-      checkpoints: [...this.checkpoints],
-      currentIndex: this.currentIndex,
-    }).then(
+    return this.stateChanged(this.snapshot()).then(
       () => true,
       () => false,
     );
@@ -191,10 +188,7 @@ export class SessionNavigation {
   private async performRecordTurnEnd(checkpoint: TurnCheckpoint): Promise<void> {
     // No save will ever reference it: release its refs instead of orphaning them.
     if (this.isSuspended) return this.releaseFileCheckpoints([checkpoint]);
-    const discarded = this.checkpoints.splice(
-      this.currentIndex + 1,
-      this.checkpoints.length - this.currentIndex - 1,
-    );
+    const discarded = this.checkpoints.splice(this.currentIndex + 1);
     this.checkpoints.push(checkpoint);
     this.currentIndex = this.checkpoints.length - 1;
     await this.persistState();
@@ -213,10 +207,9 @@ export class SessionNavigation {
     const checkpoints = this.checkpoints;
     this.checkpoints = [];
     this.currentIndex = -1;
-    await releaseCheckpoints(
-      this.gitForRepository,
+    await this.releaseFileCheckpoints(
       checkpoints.filter(
-        (checkpoint): checkpoint is GitCheckpoint =>
+        (checkpoint) =>
           checkpoint.kind === "git" && !checkpoint.beforeRef.startsWith(HISTORY_REF_ROOT),
       ),
     );

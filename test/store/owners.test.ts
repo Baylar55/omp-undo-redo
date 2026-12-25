@@ -10,10 +10,9 @@ import {
 } from "../../src/store/owners.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { SessionNavigation } from "../../src/session/navigation.js";
 import type { GitRepository, GitRunner, NavigationPort } from "../../src/types.js";
-import { gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
+import { defaultPool, gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
 import { HISTORY_REF_ROOT } from "../../src/store/refs.js";
 import { storeEnv } from "../../src/store/git-store.js";
 import { resolvePersistentHostId, resolveRuntimeScope } from "../../src/store/host-identity.js";

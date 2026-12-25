@@ -118,7 +118,7 @@ export interface GitRunOptions {
   onStdout?: (chunk: string) => void;
 }
 
-export type GitRunError = "unavailable" | "timeout" | "killed";
+type GitRunError = "unavailable" | "timeout" | "killed";
 
 export type OwnershipMode = "v2" | "legacy";
 

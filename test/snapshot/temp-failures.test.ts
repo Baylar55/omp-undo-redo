@@ -7,12 +7,12 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ompUndoRedo from "../../src/index.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { SessionNavigation } from "../../src/session/navigation.js";
 import type { GitRunner } from "../../src/types.js";
 import {
   context,
+  defaultPool,
   FakeExtensionApi,
   git as rawGit,
   makeRepository,

@@ -44,10 +44,10 @@ export function isMainSession(services: ExtensionServices, ctx: AnyContext): boo
 
 /** Work touching snapshot stores is in flight: eviction defers to it. */
 function storeWorkInFlight(services: ExtensionServices): boolean {
-  const sessions = [...services.sessions.values()];
   return (
-    sessions.some((s) => s.capture !== undefined) ||
-    sessions.some((s) => s.finalize !== undefined) ||
+    [...services.sessions.values()].some(
+      (s) => s.capture !== undefined || s.finalize !== undefined,
+    ) ||
     services.activeOperations.size > 0 ||
     services.housekeepingOperations.size > 0
   );
@@ -73,7 +73,7 @@ export function startBootHousekeeping(services: ExtensionServices): Promise<void
   return services.bootEviction;
 }
 
-export function activeSessionHashes(services: ExtensionServices): ReadonlySet<string> {
+function activeSessionHashes(services: ExtensionServices): ReadonlySet<string> {
   const hashes = new Set<string>(services.explicitActiveHashes);
   for (const [sessionId, state] of services.sessions) {
     if (state.navigation || state.turn?.phase === "ready" || state.initialization) {

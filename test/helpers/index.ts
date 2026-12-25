@@ -11,8 +11,13 @@ import { storeRootDirectory } from "../../src/infra/paths.js";
 import { privateRepositoryPath } from "../../src/store/setup.js";
 import { ensureGitSnapshotStore, snapshotRunnerEnv } from "../../src/store/git-store.js";
 import { resolveRepository } from "../../src/store/discovery.js";
+import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
 
 const execFileAsync = promisify(execFile);
+
+/** The pool of tests that capture without an extension copy; `test/setup.ts`
+ *  releases its leases after each file. */
+export const defaultPool = new IndexLeasePool();
 
 type Handler = (...args: unknown[]) => unknown;
 

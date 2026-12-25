@@ -4,11 +4,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { createSnapshotCommit } from "../../src/snapshot/tree.js";
 import { ownedPathsInWorktree, snapshotRunnerEnv } from "../../src/store/git-store.js";
-import { git, gitRepository, rmRetry } from "../helpers/index.js";
+import { defaultPool, git, gitRepository, rmRetry } from "../helpers/index.js";
 
 // A home directory that is a Git repository puts the store root inside the
 // worktree. The glob characters check the pathspecs are literal.

@@ -132,19 +132,6 @@ export class IndexLeasePool {
   }
 }
 
-/** The pool tests pass when capturing without an extension copy. Nothing
- *  releases it at shutdown, so `src/` must always pass its copy's pool. */
-export const defaultPool = new IndexLeasePool();
-
-/** `defaultPool.releasePersistentSnapshotIndices`, for tests that capture
- *  without an extension copy. */
-export function releasePersistentSnapshotIndices(
-  sessionIds: Iterable<string>,
-  options?: { inUse?: boolean },
-): Promise<void> {
-  return defaultPool.releasePersistentSnapshotIndices(sessionIds, options);
-}
-
 /** Releases every lease of every pool in this process, idle or checked out.
  *  Only for a process that hosts no other live copy of the extension: test
  *  workers, whose sessions never shut down. */

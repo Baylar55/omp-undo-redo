@@ -13,8 +13,6 @@ export async function pruneExpiredTombstones(
   getActive: () => ReadonlySet<string>,
   isLive: (sessionHash: string) => Promise<boolean>,
 ): Promise<void> {
-  // Retention off: a cutoff of "now" would prune every eligible tombstone.
-  if (retentionDays <= 0) return;
   const tombstoneCutoff = Date.now() - retentionDays * 2 * 24 * 60 * 60 * 1000;
   let files: string[];
   try {

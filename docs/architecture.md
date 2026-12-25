@@ -127,8 +127,8 @@ src/
   host release changes behavior, read this file first.
 - **`store/`**: a snapshot store is the extension's own bare repository (Git mode borrows the
   user's objects through alternates; Private-Git owns a worktree-less repository per workspace).
-  `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished, orphaned
-  temp directories, and code that exists only for upgrades from old versions.
+  `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished, and orphaned
+  temp directories.
 - **`snapshot/`**: the two snapshots of a turn and restoring one over the worktree. Commit-message
   markers are the single source of what a snapshot left out.
 - **`history/`**: the per-session history file in a store, its schema, expiry and liveness.

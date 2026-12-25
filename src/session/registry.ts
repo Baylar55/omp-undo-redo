@@ -82,14 +82,9 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   const heartbeatTimer = setInterval(() => {
     // Index lease dirs too: the temp sweep deletes ones untouched for 24h.
     void services.leasePool.touchLeases();
-    const tracked = new Set<string>([
-      ...[...sessions].flatMap(([id, s]) => (s.navigation === undefined ? [] : [id])),
-      ...[...sessions].flatMap(([id, s]) => (s.initialization === undefined ? [] : [id])),
-      ...[...sessions].flatMap(([id, s]) => (s.turn?.phase === "ready" ? [id] : [])),
-    ]);
-    for (const sessionId of tracked) {
-      const backend = sessions.get(sessionId)?.backend;
-      if (!backend || backend.kind === "session") continue;
+    for (const [sessionId, { navigation, initialization, turn, backend }] of sessions) {
+      if (!navigation && !initialization && turn?.phase !== "ready") continue;
+      if (backend?.kind !== "git") continue;
       const sessionHash = checkpointNamespace(sessionId);
       void touchSessionHeartbeat(historyDirectory(backend.repository), sessionHash);
     }

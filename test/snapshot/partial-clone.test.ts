@@ -6,13 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
 import { releaseCheckpoint } from "../../src/snapshot/checkpoint-refs.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { snapshotRunnerEnv, storeEnv } from "../../src/store/git-store.js";
 import { GcQueue } from "../../src/store/maintenance/gc.js";
 import { gcPendingPath, markGcPending } from "../../src/store/refs.js";
 import type { GitCheckpoint, GitRepository, GitRunner } from "../../src/types.js";
-import { git, gitRepository, makeRepository, rmRetry } from "../helpers/index.js";
+import { defaultPool, git, gitRepository, makeRepository, rmRetry } from "../helpers/index.js";
 
 /** Files outside the sparse checkout; the clone never downloaded them. */
 const OUTSIDE = {
