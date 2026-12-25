@@ -45,6 +45,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - In a sparse checkout, one new file outside the checked-out folders turned file undo off for the turn, and `/undo` left a turn's edits to tracked files there in place, yet reported success.
 - Quitting right after a turn, or while a background job kept it open, lost its file undo: after a restart `/undo` moved only the conversation back; quitting now waits up to 1 s to save such a turn.
 - Using a session in another linked worktree, by `/wt` or by resuming it there, erased the undo history of the first one; each now keeps its own.
+- Linux/macOS: `/undo` and `/redo` made a private file they rewrote, such as a key with mode `0600`, readable by other users; it now keeps its permissions (a deleted file that is created again [still gets the default ones](./README.md#what-gets-stored-and-what-isnt-restored)).
 - With `OMP_UNDO_REDO_RETENTION_DAYS` under `1`, the snapshots of a closed session were still kept for 24 hours; they now expire as set, after 30 minutes at the earliest.
 - Windows: a session file locked for a moment at startup, for example by an antivirus scan, stopped the undo history from being saved for the whole session.
 - Windows: `/undo` and `/redo` failed for a turn that changed only the letter case of a big folder's name (hundreds of files).

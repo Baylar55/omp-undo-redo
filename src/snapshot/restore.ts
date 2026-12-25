@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants, copyFile, lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
@@ -257,6 +257,51 @@ async function restoreEditedFiles(
     restored = false;
   }
   return restored;
+}
+
+/** The permissions of each file of `changes` on disk, by path. Git writes
+ *  every file it restores anew, with the default ones, and records only the
+ *  executable bit: a private key would come back readable by other users. */
+async function filePermissions(
+  worktree: string,
+  changes: readonly TreeChange[],
+): Promise<Map<string, number>> {
+  const permissions = new Map<string, number>();
+  await Promise.all(
+    changes.map(async ({ path }) => {
+      const stats = await lstat(join(worktree, path)).catch(() => null);
+      if (stats?.isFile()) permissions.set(path, stats.mode & 0o777);
+    }),
+  );
+  return permissions;
+}
+
+/** Gives the files of `changes` their `permissions` back, once the restore
+ *  wrote (`applied`: with the executable bit the restore changed) or was rolled
+ *  back. Best effort, and never through a symlink now in a file's place.
+ *  shortcut: until then other users can read the file for an instant; closing
+ *  that gap takes a umask of its own for the git child. */
+async function restorePermissions(
+  worktree: string,
+  changes: readonly TreeChange[],
+  permissions: ReadonlyMap<string, number>,
+  applied: boolean,
+): Promise<void> {
+  await Promise.all(
+    changes.map(async ({ path, sourceMode, targetMode }) => {
+      let mode = permissions.get(path);
+      if (mode === undefined) return;
+      if (applied && sourceMode === "100644" && targetMode === "100755")
+        mode |= (mode & 0o444) >> 2;
+      if (applied && sourceMode === "100755" && targetMode === "100644") mode &= ~0o111;
+      const file = join(worktree, path);
+      const stats = await lstat(file).catch(() => null);
+      if (!stats?.isFile() || (stats.mode & 0o777) === mode) return;
+      await chmod(file, mode).catch((error: unknown) =>
+        debugLog({ event: "restore-permissions-failed", path, error: String(error) }),
+      );
+    }),
+  );
 }
 
 /** Paths of `expected` whose worktree file, hashed under `config` and the
@@ -590,6 +635,7 @@ async function applyPatch(
     }
     const editsDirectory = join(tempDirectory, "edits");
     const edited = await copyEditedFiles(worktree, changes, exact, editsDirectory);
+    const permissions = await filePermissions(worktree, changes);
     // The manual steps an interrupted restore is reported with put every file
     // at the source, so the copies outlive it: moved to a name the startup
     // sweep leaves alone or, failing that, left where they are.
@@ -662,14 +708,18 @@ async function applyPatch(
       }
     }
     if (applied.code === 0 && !lingering) {
-      if (reconvert.length === 0) return { restoredFiles };
-      // Without stat data in the index every path is rewritten.
-      const checkout = await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
-        env: targetEnv,
-        stdin: reconvert.map((path) => `${path}\0`).join(""),
-        ...restore,
-      });
-      return !checkout.error && checkout.code === 0 ? { restoredFiles } : await interrupted();
+      let complete = true;
+      if (reconvert.length > 0) {
+        // Without stat data in the index every path is rewritten.
+        const checkout = await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
+          env: targetEnv,
+          stdin: reconvert.map((path) => `${path}\0`).join(""),
+          ...restore,
+        });
+        complete = !checkout.error && checkout.code === 0;
+      }
+      await restorePermissions(worktree, changes, permissions, true);
+      return complete ? { restoredFiles } : await interrupted();
     }
     const editedPaths = new Set(edited);
     const unedited = changes.filter((change) => !editedPaths.has(change.path));
@@ -684,14 +734,16 @@ async function applyPatch(
       patchPath,
       applyArgs,
     );
+    await restorePermissions(worktree, changes, permissions, false);
     // Where the check above passed again: the worktree is back at the source
     // (edits outside the hunks aside), so a retry is all the user needs.
     const back = await invoke(git, [...checkArgs, patchPath], checkOptions);
     return editsBack && !back.error && back.code === 0 ? "failed" : await interrupted();
   } catch (error) {
     debugLog({ event: "restore-failed", error: String(error) });
-    // Nothing from `git apply` on can throw (`invoke` returns its errors, both
-    // rollbacks are caught), so an exception here means nothing was written.
+    // Nothing from `git apply` on can throw (`invoke` returns its errors; both
+    // rollbacks and every `chmod` are caught), so an exception here means
+    // nothing was written.
     return "failed";
   } finally {
     if (tempDirectory !== null) {
