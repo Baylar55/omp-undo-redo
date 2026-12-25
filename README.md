@@ -11,7 +11,7 @@ Used by [harness-remote](https://github.com/giuliastro/harness-remote), whose re
 Know this before relying on it:
 
 - **Snapshots are plaintext copies of your worktree**, kept outside the repository: in Git projects, unignored files such as `.env.local`; in non-Git folders, `.env` and private keys too. They are deleted 2 days (configurable) after the session's last use, not securely erased. Git LFS file content is kept longer; see [SECURITY.md](./SECURITY.md#snapshot-storage).
-- **`/undo` reverts every file changed during the turn**, including edits from your editor or a build watcher, and lists what it restored.
+- **`/undo` reverts every file changed during the turn**, including edits from your editor or a build watcher, and lists what it restored. A turn [can outlast the agent's reply](#usage).
 - **Not restored:** ignored files, nested Git repositories, files locked by another program, Git LFS content removed by `git lfs prune`. A file a turn moved out of a nested repository stays where the turn put it, and the result names it. If it was copied and then deleted instead, moved over an existing file, or rewritten after the move, `/undo` can lose it; `/redo` returns it until your next prompt. A turn that touched files under a symlink or Windows junction cannot be undone or redone until the link is replaced.
 - **No file snapshots** in a non-Git home directory, drive root or temp directory: only the conversation moves back.
 
@@ -46,9 +46,11 @@ Neither command takes arguments or starts a model turn. Both wait for the agent 
 
 Snapshots are taken when a turn starts and when it ends, so anything that changes a file mid-turn (a formatter on save, another OMP process in the same repository) is reverted with the agent's edits. Check the restored-file list ("Restored files: notes.md, src/app.ts.") for files the agent did not touch. Edits made after the turn are safe: if they overlap the turn's changes, `/undo` refuses and names the conflicting files (an edit anywhere in a file the turn renamed counts, since the rename changes the whole file); otherwise they stay in place.
 
+A turn can outlast the agent's reply. Unless you interrupted the reply, OMP keeps the turn open while background jobs or subagents run, until the agent has handled their results, so that `/undo` covers their edits too; Pi before 0.80.4 always keeps it open. Your next prompt, `/undo`, `/redo` or session navigation ends a turn still open. Files you edit before it ends count as changed during the turn: `/undo` reverts them too, without a conflict warning, and `/redo` brings them back. Files a job changes after the turn ended are not part of it.
+
 - **Restarts:** history survives resuming the session in the same worktree until retention expires. If file history is missing, undo moves only the conversation, with a warning.
 - **Moving the session** (`/move`, `/wt`, `!cd`) to another worktree or non-Git folder clears redo, and undo never touches the folder you left: turns made there move only the conversation. Move back and their files can be undone again, except between linked worktrees (`/wt`), which share one history file per session.
-- **Subagents** (`task`, eval `agent()`, `/tan`) have no undo of their own; their edits belong to the parent turn.
+- **Subagents** (`task`, eval `agent()`, `/tan`) have no undo of their own; their edits belong to the parent turn while it is open.
 - **Staged changes stay staged:** the Git index is never touched, so `git status` may show `MM`. See [Staged changes after undo or redo](./docs/troubleshooting.md#staged-changes-after-undo-or-redo-mm-in-git-status).
 - **Interrupted undo/redo** is settled on the next session load. If files were left partly restored, follow [Restoring files after an interrupted undo or redo](./docs/troubleshooting.md#restoring-files-after-an-interrupted-undo-or-redo).
 - **Limits:** about 9,000 turns of history survive a resume. A turn whose first snapshot is not ready within 25 s of a tool call is recorded conversation-only.

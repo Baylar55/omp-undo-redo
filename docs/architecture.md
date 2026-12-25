@@ -179,6 +179,11 @@ The host's agent loop is separate and one per extension copy: `flags.run` is `id
 `held` (between loops of one run, for a continuation). OMP sends no `agent_end` for a run that `/new`
 or `/resume` cuts off, so the switch itself sets `idle`; a fork leaves the run going.
 
+OMP also announces a continuation while a background job or subagent runs, so the turn is `held`
+until its result is handled; after a user interrupt it does not, and the turn ends at once. The
+user's edits while it is held land in the after-snapshot with the job's: the two cannot be told
+apart, and ending the turn at the reply would leave the job's edits in no turn.
+
 `Turn`'s methods and `agentEnd` (`session/turn-end.ts`) are never `async`: ending the run, claiming
 the turn and registering its finalize are one step an `await` must not split. `npm run lint`
 enforces this (`eslint.config.mjs`: the `synchronous(...)` entries).

@@ -57,8 +57,10 @@ export function registerEvents(
   pi.on("tool_call", (_event, ctx) => registry.toolCall(ctx));
 
   // `willContinue` (OMP): the host already scheduled a retry or continuation,
-  // which is not a settle; the turn stays open for its edits. Under Pi any
-  // `agent_end` may be followed by one, so the turn always stays open.
+  // or a background job or subagent still runs. Not a settle: the turn stays
+  // open for its edits (and takes in the user's meanwhile, see the README).
+  // Under Pi any `agent_end` may be followed by a continuation, so the turn
+  // always stays open.
   pi.on("agent_end", (event, ctx) =>
     track(
       () => registry.agentEnd(ctx, event.willContinue === true || services.flags.runsEndAtSettle),
