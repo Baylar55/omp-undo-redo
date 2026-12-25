@@ -96,7 +96,7 @@ function sessionCheckpoint(parentLeafId: string | null, leafId: string): Session
 function makeNavigation(
   session: NavigationPort & { leaf: string; navigateCalls: string[] },
 ): SessionNavigation {
-  return new SessionNavigation(session, mockGit());
+  return new SessionNavigation(session, mockGit);
 }
 
 describe("session navigation", () => {
@@ -319,7 +319,7 @@ describe("session navigation", () => {
   it("reports Git restore failures and keeps a checkpoint whose refs cannot be listed", async () => {
     const session = port();
     const failingGit: GitRunner = async () => ({ stdout: "", stderr: "fatal", code: 128 });
-    const navigation = new SessionNavigation(session, failingGit);
+    const navigation = new SessionNavigation(session, () => failingGit);
     const unpromoted: GitCheckpoint = {
       ...checkpoint("u1", "a1"),
       beforeRef: "refs/omp-undo-redo/v2/owner/a1/before",
@@ -336,7 +336,7 @@ describe("session navigation", () => {
       releaseApply = resolve;
     });
     let applyCalls = 0;
-    const navigation = new SessionNavigation(session, mockGit(), undefined, undefined, async () => {
+    const navigation = new SessionNavigation(session, mockGit, undefined, async () => {
       applyCalls++;
       await applyGate;
       return { status: "applied", nestedRepositories: [], unreadableFiles: [], restoredFiles: [] };
@@ -399,8 +399,7 @@ describe("session navigation", () => {
     const applied: Array<[string, string]> = [];
     const navigation = new SessionNavigation(
       session,
-      mockGit(),
-      undefined,
+      mockGit,
       undefined,
       async (_checkpoint, sourceHash, targetHash) => {
         applied.push([sourceHash, targetHash]);
@@ -463,7 +462,7 @@ describe("session navigation", () => {
       calls++;
       return { stdout: "", stderr: "", code: 0 };
     };
-    const navigation = new SessionNavigation(port(), git);
+    const navigation = new SessionNavigation(port(), () => git);
     await navigation.recordTurnEnd(sessionCheckpoint("u1", "a1"));
     await navigation.suspend();
     expect(calls).toBe(0);
@@ -474,8 +473,7 @@ describe("session navigation", () => {
     const make = (save: () => Promise<void>) =>
       new SessionNavigation(
         port(),
-        mockGit(),
-        undefined,
+        mockGit,
         save,
         async () => ({
           status: "applied",
@@ -511,11 +509,10 @@ describe("session navigation", () => {
     const refUpdates: string[] = [];
     const navigation = new SessionNavigation(
       port(),
-      async (_args, options) => {
+      () => async (_args, options) => {
         if (options?.stdin) refUpdates.push(options.stdin);
         return { stdout: "", stderr: "", code: 0 };
       },
-      undefined,
       async (state) => void saves.push(state.checkpoints.length),
       async () => {
         applyCalls++;
@@ -652,8 +649,7 @@ describe("runNavigation", () => {
         let stub: Stub = () => ({ status: "applied" });
         const navigation = new SessionNavigation(
           session,
-          mockGit(),
-          undefined,
+          mockGit,
           undefined,
           async (_checkpoint, sourceHash) => {
             const result = stub(sourceHash);

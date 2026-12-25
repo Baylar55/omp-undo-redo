@@ -401,7 +401,7 @@ describe("temp-directory failure resilience", () => {
             return { cancelled: false };
           },
         },
-        gitRunner,
+        () => gitRunner,
       );
       await nav.recordTurnEnd(afterRes.checkpoint);
 
@@ -530,7 +530,7 @@ describe("temp-directory failure resilience", () => {
             return { cancelled: false };
           },
         },
-        gitRunner,
+        () => gitRunner,
       );
       await nav.recordTurnEnd(afterRes.checkpoint);
 

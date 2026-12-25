@@ -46,9 +46,7 @@ export const DEFAULT_EXCLUDES = [
 /** The same names as earlier versions seeded them, without the trailing
  *  slash: `updateExclude` rewrites such a line in place (keeping its position,
  *  which a negation can make significant). */
-const LEGACY_EXCLUDES = new Set<string>(
-  DEFAULT_EXCLUDES.filter((entry) => entry.endsWith("/")).map((entry) => entry.slice(0, -1)),
-);
+const LEGACY_EXCLUDES = new Set<string>(DEFAULT_EXCLUDES.map((entry) => entry.slice(0, -1)));
 
 /** Per-workspace private repositories: a non-git workspace is snapshotted
  *  through a private git repo stored under the omp state root, keyed by the

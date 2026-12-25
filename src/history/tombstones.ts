@@ -47,30 +47,20 @@ export async function pruneExpiredTombstones(
   }
 }
 
-export async function readTombstone(
+export async function hasTombstone(
   tombstoneFilePath: string,
   sessionHash: string,
-): Promise<ExpirationTombstone | null> {
+): Promise<boolean> {
   try {
     const content = await readFile(tombstoneFilePath, "utf8");
-    const parsed = JSON.parse(content) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    const candidate = parsed as Record<string, unknown>;
-    if (
-      candidate.expired === true &&
-      candidate.sessionHash === sessionHash &&
-      typeof candidate.expiredAt === "string" &&
-      candidate.reason === "age"
-    ) {
-      return {
-        expired: true,
-        sessionHash,
-        expiredAt: candidate.expiredAt,
-        reason: "age",
-      };
-    }
-    return null;
+    const parsed = JSON.parse(content) as Partial<ExpirationTombstone> | null;
+    return (
+      parsed?.expired === true &&
+      parsed.sessionHash === sessionHash &&
+      typeof parsed.expiredAt === "string" &&
+      parsed.reason === "age"
+    );
   } catch {
-    return null;
+    return false;
   }
 }

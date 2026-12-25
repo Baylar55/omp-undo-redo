@@ -504,7 +504,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
 
       const restored = { status: "moved", files: "restored", restoredFiles: ["tracked.txt"] };
@@ -577,7 +577,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
 
       const hole = { status: "moved", files: "unavailable", reason: "checkpoint_removed" };
@@ -631,7 +631,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
       expect((await navigation.undo()).status).toBe("moved");
       expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("before\n");
@@ -706,7 +706,7 @@ describe("checkpoint owner boundaries", () => {
             return { cancelled: false };
           },
         };
-        const navigation = new SessionNavigation(port, git);
+        const navigation = new SessionNavigation(port, () => git);
         await navigation.recordTurnEnd(retained);
         expect(await navigation.undo()).toEqual({
           status: "moved",

@@ -5,7 +5,7 @@ import { HELD_OPEN_RETRY, heldOpen, writeJsonAtomic } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "../store/git-store.js";
 import { touchSessionHeartbeat } from "./liveness.js";
-import { readTombstone } from "./tombstones.js";
+import { hasTombstone } from "./tombstones.js";
 import type {
   GitRepository,
   GitRunner,
@@ -86,8 +86,7 @@ export class SessionHistoryStore {
     const sessionHash = checkpointNamespace(this.sessionId);
     const dir = historyDirectory(this.repository);
     const tombstoneFile = tombstonePath(this.repository, this.sessionId);
-    const tombstone = await readTombstone(tombstoneFile, sessionHash);
-    if (tombstone) {
+    if (await hasTombstone(tombstoneFile, sessionHash)) {
       return { status: "expired" };
     }
 

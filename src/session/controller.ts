@@ -79,7 +79,6 @@ function createNavigation(
       getBranch: (fromId) => manager.getBranch(fromId),
       getEntry: (id) => manager.getEntry(id),
     },
-    undefined, // no single runner: the factory resolves one per checkpoint repository
     gitForRepository,
     stateChanged,
     undefined,
@@ -267,20 +266,16 @@ export async function initializeNavigation(
     if (loadResult?.status === "loaded") {
       restored = loadResult.state;
     } else if (loadResult?.status === "expired") {
-      restored = null;
       if (ctx.ui?.notify) {
         ctx.ui.notify(HISTORY_EXPIRED_NOTICE, "warning");
       }
     } else if (loadResult?.status === "unavailable" && loadResult.reason !== "missing") {
-      restored = null;
       if (ctx.ui?.notify) {
         ctx.ui.notify(
           loadResult.reason === "other_worktree" ? HISTORY_MOVED_NOTICE : HISTORY_UNLOADABLE_NOTICE,
           "warning",
         );
       }
-    } else {
-      restored = null;
     }
     let navigationState = restored ?? reconstructSessionHistory(ctx.sessionManager, leafId);
     // ponytail: without loaded history (expired, unusable, missing) the intent

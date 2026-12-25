@@ -30,20 +30,18 @@ export function defaultGitRunnerFactory(cwd: string, env?: Record<string, string
  *  completes; a `failure` entry records a failed Private-Git init so session
  *  fallback is reused without retrying. Keyed by canonical cwd (private) or
  *  worktree (git mode). */
-type ActivePrivateRepoEntry = {
+export type PrivateRepoEntry = {
   repository?: GitRepository;
   git?: GitRunner;
   ready: Promise<boolean>;
 };
 
-export type PrivateRepoEntry = ActivePrivateRepoEntry;
-
 function startPrivateRepo(
   canonical: string,
   gitRunnerFactory: CwdGitRunnerFactory,
-): ActivePrivateRepoEntry {
+): PrivateRepoEntry {
   const storeRoot = storeRootDirectory();
-  const entry: ActivePrivateRepoEntry = {
+  const entry: PrivateRepoEntry = {
     repository: undefined,
     git: undefined,
     ready: Promise.resolve(false),
@@ -86,8 +84,8 @@ async function resolvePrivateGit(
 function startGitStore(
   found: DiscoveredRepository,
   gitRunnerFactory: CwdGitRunnerFactory,
-): ActivePrivateRepoEntry {
-  const entry: ActivePrivateRepoEntry = { ready: Promise.resolve(false) };
+): PrivateRepoEntry {
+  const entry: PrivateRepoEntry = { ready: Promise.resolve(false) };
   entry.ready = (async (): Promise<boolean> => {
     try {
       const storeDir = await ensureGitSnapshotStore(gitRunnerFactory, found, storeRootDirectory());

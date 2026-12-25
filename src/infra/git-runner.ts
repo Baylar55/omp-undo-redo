@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { GitRunError, GitRunner } from "../types.js";
+import type { GitCommandResult, GitRunner } from "../types.js";
 import { debugLog } from "./debug-log.js";
 
 const TERMINATION_GRACE_MS = 250;
@@ -37,13 +37,6 @@ async function findGitOnPath(env: NodeJS.ProcessEnv): Promise<string | null> {
  *  purpose: a timeout degrades the turn to session-only, so it must only fire
  *  when the child is genuinely wedged, never on a merely slow workspace. */
 export const DEFAULT_TIMEOUT_MS = 120_000;
-
-type ChildResult = {
-  stdout: string;
-  stderr: string;
-  code: number;
-  error?: GitRunError;
-};
 
 export interface GitRunnerDependencies {
   /** Fixed env merged after `process.env` (minus `STRIPPED_ENV`) and before per-invocation
@@ -173,8 +166,8 @@ async function runGit(
   options: Parameters<GitRunner>[1],
   dependencies: GitRunnerDependencies,
   direct: DirectGit | null,
-): Promise<ChildResult> {
-  const { promise, resolve } = Promise.withResolvers<ChildResult>();
+): Promise<GitCommandResult> {
+  const { promise, resolve } = Promise.withResolvers<GitCommandResult>();
   // Windows env names are case-insensitive.
   const inherited = Object.entries(process.env).filter(
     ([key]) => !Object.hasOwn(STRIPPED_ENV, process.platform === "win32" ? key.toUpperCase() : key),
@@ -232,7 +225,7 @@ async function runGit(
     deadlineTimer = undefined;
     graceTimer = undefined;
   };
-  const settle = (result: ChildResult) => {
+  const settle = (result: GitCommandResult) => {
     if (settled) return;
     settled = true;
     clearTimers();
@@ -365,8 +358,6 @@ export function createGitRunner(cwd: string, dependencies: GitRunnerDependencies
   if (env) runner.env = env;
   return runner;
 }
-
-type GitCommandResult = Awaited<ReturnType<GitRunner>>;
 
 /** Every command on a temporary index (`GIT_INDEX_FILE` in its env) runs with
  *  `core.splitIndex=false`: a repository that enables it would otherwise have

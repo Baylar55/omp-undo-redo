@@ -147,11 +147,8 @@ export function createServices(deps: OmpUndoRedoDependencies): ExtensionServices
   const toolCallDeadlineMs = deps.toolCallDeadlineMs ?? DEFAULT_TOOL_CALL_DEADLINE_MS;
   const finalizeDeadlineMs = deps.finalizeDeadlineMs ?? DEFAULT_FINALIZE_DEADLINE_MS;
   function gitRunnerFor(repository: GitRepository): GitRunner {
-    const entry =
-      privateRepositories.get(repository.worktree) ?? privateRepositories.get(repository.commonDir);
-    if (entry && "git" in entry && entry.git && entry.repository?.gitDir === repository.gitDir) {
-      return entry.git;
-    }
+    const entry = privateRepositories.get(repository.worktree);
+    if (entry?.git && entry.repository?.gitDir === repository.gitDir) return entry.git;
     return gitRunnerFactory(repository.worktree, snapshotRunnerEnv(repository));
   }
   const ownerRegistry = new CheckpointOwnerRegistry({

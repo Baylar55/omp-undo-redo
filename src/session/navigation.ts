@@ -1,7 +1,5 @@
 import type {
   GitCheckpoint,
-  GitRepository,
-  GitRunner,
   GitRunnerFactory,
   ManualRestore,
   NavigationPort,
@@ -44,7 +42,6 @@ export class SessionNavigation {
   private currentIndex = -1;
   private navigateTree: NavigationPort["navigateTree"] = async () => ({ cancelled: true });
   private expectedTreeNavigation: ExpectedTreeNavigation | null = null;
-  private readonly gitForRepository: GitRunnerFactory;
   private navigationTail: Promise<void> = Promise.resolve();
   private restoreTail: Promise<void> = Promise.resolve();
   private stateChanged: (state: NavigationState) => Promise<void>;
@@ -53,31 +50,12 @@ export class SessionNavigation {
   private isSuspended = false;
 
   constructor(
-    port: SessionPort,
-    git: GitRunner,
-    gitFactory?: undefined,
-    stateChanged?: (state: NavigationState) => Promise<void>,
-    applyGit?: ApplyCheckpoint,
-    intents?: RestoreIntentPort,
-  );
-  constructor(
-    port: SessionPort,
-    git: undefined,
-    gitFactory: GitRunnerFactory,
-    stateChanged?: (state: NavigationState) => Promise<void>,
-    applyGit?: ApplyCheckpoint,
-    intents?: RestoreIntentPort,
-  );
-  constructor(
     private readonly port: SessionPort,
-    git: GitRunner | undefined,
-    gitFactory?: GitRunnerFactory,
+    private readonly gitForRepository: GitRunnerFactory,
     stateChanged?: (state: NavigationState) => Promise<void>,
     applyGit?: ApplyCheckpoint,
     intents?: RestoreIntentPort,
   ) {
-    // The overloads guarantee one of `git` / `gitFactory`.
-    this.gitForRepository = gitFactory ?? ((_repository: GitRepository) => git!);
     this.stateChanged = stateChanged ?? (async () => undefined);
     this.applyGit =
       applyGit ??

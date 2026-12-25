@@ -794,7 +794,7 @@ describe("history-safe Git checkpoints", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(navigationPort, snap);
+      const navigation = new SessionNavigation(navigationPort, () => snap);
       await navigation.recordTurnEnd(checkpoint);
 
       expect((await navigation.undo()).status).toBe("moved");
@@ -847,7 +847,7 @@ describe("history-safe Git checkpoints", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(navigationPort, snap);
+      const navigation = new SessionNavigation(navigationPort, () => snap);
       await navigation.recordTurnEnd(checkpoint);
 
       expect((await navigation.undo()).status).toBe("moved");
@@ -2347,7 +2347,7 @@ describe("history-safe Git checkpoints", () => {
         getEntry: () => undefined,
         navigateTree: async () => ({ cancelled: false }),
       };
-      const navigation = new SessionNavigation(navigationPort, snap);
+      const navigation = new SessionNavigation(navigationPort, () => snap);
       await navigation.recordTurnEnd(checkpoint);
 
       expect(await navigation.undo()).toEqual({
