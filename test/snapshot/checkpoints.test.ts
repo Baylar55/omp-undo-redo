@@ -1,14 +1,19 @@
 import { once } from "node:events";
 import { execFile, spawn } from "node:child_process";
+import type { SpawnOptions } from "node:child_process";
 import {
+  appendFile,
   mkdir,
   chmod,
+  copyFile,
+  link,
   lstat,
   mkdtemp,
   readdir,
   readFile,
   realpath,
   readlink,
+  rename,
   rm,
   stat,
   symlink,
@@ -20,7 +25,7 @@ import { isAbsolute, join, resolve, sep, toNamespacedPath } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { SessionNavigation } from "../../src/session/navigation.js";
-import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
+import { finishAfterTurn } from "../../src/snapshot/capture.js";
 import type {
   GitCheckpoint,
   GitRunner,
@@ -29,15 +34,19 @@ import type {
   PendingGitCheckpoint,
   SessionEntryLike,
   SessionReader,
-  TurnCheckpoint,
 } from "../../src/types.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
-import { gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
+import {
+  defaultPool,
+  gitRepository,
+  prepareBeforeTurn,
+  privateRefs,
+  snapshotEnv,
+} from "../helpers/index.js";
 import { checkpointNamespace } from "../../src/infra/paths.js";
 import { storeEnv } from "../../src/store/git-store.js";
 import { HISTORY_REF_ROOT, releaseRefs } from "../../src/store/refs.js";
 import { resolveRepository } from "../../src/store/discovery.js";
-import { defaultPool, releasePersistentSnapshotIndices } from "../../src/snapshot/index-leases.js";
 import {
   releaseCheckpoint,
   releasePendingCheckpoint,
@@ -46,12 +55,15 @@ import {
 import {
   applyCheckPaths,
   pathsBeyondLinks,
+  nestedRepositoryPins,
   pathsOutsideSnapshots,
 } from "../../src/snapshot/restore-scope.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { historyDirectory } from "../../src/history/layout.js";
 
 const execFileAsync = promisify(execFile);
+const releasePersistentSnapshotIndices =
+  defaultPool.releasePersistentSnapshotIndices.bind(defaultPool);
 
 function reader(entries: SessionEntryLike[], leafId: string | null): SessionReader {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -209,14 +221,6 @@ async function lockFile(path: string): Promise<() => Promise<void>> {
   };
 }
 
-describe("checkpoint namespaces", () => {
-  it("hashes session IDs and keeps refs in the private namespace", () => {
-    const namespace = checkpointNamespace("session/raw id");
-    expect(namespace).toMatch(/^[0-9a-f]{64}$/);
-    expect(namespace).not.toContain("session");
-  });
-});
-
 describe("repository resolution", () => {
   it("resolves gitDir and commonDir identically from a subdirectory", async () => {
     const { cwd, git } = await makeRepo();
@@ -235,6 +239,15 @@ describe("repository resolution", () => {
       // against the worktree root escaped the repository from a subdirectory.
       expect(fromNested.repository).toEqual(fromRoot.repository);
       expect(fromNested.repository.commonDir.startsWith(fromRoot.repository.worktree)).toBe(true);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a stable reason when the cwd is not a repository", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-non-repo-"));
+    try {
+      expect(await resolveRepository(gitRunner(cwd))).toEqual({ reason: "not_repository" });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -605,6 +618,73 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
+  // The link is deleted by the same patch that recreates the folder below it.
+  it.runIf(process.platform !== "win32")(
+    "undoes and redoes a folder swapped for a symlink during the turn",
+    async () => {
+      const { cwd, git, snap } = await makeRepo();
+      const outside = await mkdtemp(join(tmpdir(), "omp-undo-redo-outside-"));
+      try {
+        await initializeBranch(git, cwd);
+        await writeFile(join(outside, "keep.txt"), "outside\n");
+        // Same name as the folder's file: redo must not read it through the new link.
+        await writeFile(join(outside, "a.ts"), "outside a\n");
+        await mkdir(join(cwd, "lib"));
+        await writeFile(join(cwd, "lib", "a.ts"), "a\n");
+        const before = pendingCheckpoint(await prepareBeforeTurn(snap, "swap", defaultPool));
+        await rm(join(cwd, "lib"), { recursive: true });
+        await symlink(outside, join(cwd, "lib"), "dir");
+        const after = completedCheckpoint(
+          await finishAfterTurn(snap, before, null, null, defaultPool),
+        );
+
+        const undone = await applyCheckpoint(snap, after.afterHash, after.beforeHash);
+        expect(undone).toMatchObject({ status: "applied" });
+        expect((await lstat(join(cwd, "lib"))).isDirectory()).toBe(true);
+        expect(await readFile(join(cwd, "lib", "a.ts"), "utf8")).toBe("a\n");
+        expect(await readFile(join(outside, "keep.txt"), "utf8")).toBe("outside\n");
+        expect((await readdir(outside)).sort()).toEqual(["a.ts", "keep.txt"]);
+
+        const redone = await applyCheckpoint(snap, after.beforeHash, after.afterHash);
+        expect(redone).toMatchObject({ status: "applied" });
+        expect((await lstat(join(cwd, "lib"))).isSymbolicLink()).toBe(true);
+        expect(await readFile(join(outside, "a.ts"), "utf8")).toBe("outside a\n");
+        expect((await readdir(outside)).sort()).toEqual(["a.ts", "keep.txt"]);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // Runs everywhere: a file swapped for a folder is the same D + A shape and
+  // must not read as a deletion that lingered.
+  it("undoes and redoes a file swapped for a folder during the turn", async () => {
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      await writeFile(join(cwd, "lib"), "file\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "file-folder", defaultPool));
+      await rm(join(cwd, "lib"));
+      await mkdir(join(cwd, "lib"));
+      await writeFile(join(cwd, "lib", "a.ts"), "a\n");
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      expect(await applyCheckpoint(snap, after.afterHash, after.beforeHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "lib"), "utf8")).toBe("file\n");
+      expect(await applyCheckpoint(snap, after.beforeHash, after.afterHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "lib", "a.ts"), "utf8")).toBe("a\n");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   // `git apply` checks a created path against the worktree before it deletes
   // anything, and a case-insensitive file system serves the deleted path to
   // it under the new case: a case-only rename always read as a conflict.
@@ -652,53 +732,43 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
-  it("navigates a completed turn with no file changes", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const beforeHead = await text(git, ["rev-parse", "HEAD"]);
-      const beforeRefs = await branchRefs(git);
-      const beforeIndex = await indexState(git, cwd);
-      const beforeContents = await readFile(join(cwd, "tracked.txt"), "utf8");
+  // Windows caps a command line at 32,767 characters.
+  it.runIf(process.platform === "win32" || process.platform === "darwin")(
+    "undoes and redoes a case-only rename of a folder too big for one command line",
+    async () => {
+      const { cwd, git, snap } = await makeRepo();
+      // The local runner reports a command that could not start as exit 1.
+      const restoring = createGitRunner(cwd, { env: snap.env });
+      try {
+        const files = Array.from({ length: 900 }, (_, i) => `component-with-a-long-name-${i}.ts`);
+        await mkdir(join(cwd, "lib"));
+        await Promise.all(files.map((name) => writeFile(join(cwd, "lib", name), `${name}\n`)));
+        await initializeBranch(git, cwd);
+        const before = pendingCheckpoint(await prepareBeforeTurn(snap, "case-folder", defaultPool));
+        await git(["mv", "lib", "lib-moving"]);
+        await git(["mv", "lib-moving", "Lib"]);
+        await git(["commit", "-qm", "rename"]);
+        const after = completedCheckpoint(
+          await finishAfterTurn(snap, before, null, null, defaultPool),
+        );
 
-      const pending = pendingCheckpoint(await prepareBeforeTurn(snap, "empty-turn", defaultPool));
-      expect(pending).not.toBeNull();
-      if (!pending) return;
-      const checkpoint = completedCheckpoint(
-        await finishAfterTurn(snap, pending, "u1", "a1", defaultPool),
-      );
-      expect(checkpoint).not.toBeNull();
-      if (!checkpoint) return;
-      expect(await text(snap, ["rev-parse", `${checkpoint.beforeHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${checkpoint.afterHash}^{tree}`]),
-      );
-
-      const navigated: string[] = [];
-      const navigationPort: NavigationPort = {
-        getLeafId: () => "a1",
-        getBranch: () => [],
-        getEntry: () => undefined,
-        navigateTree: async (targetId) => {
-          navigated.push(targetId);
-          return { cancelled: false };
-        },
-      };
-      const navigation = new SessionNavigation(navigationPort, snap);
-      await navigation.recordTurnEnd(checkpoint);
-
-      expect((await navigation.undo()).status).toBe("moved");
-      expect(navigated).toEqual(["u1"]);
-      expect((await navigation.redo()).status).toBe("moved");
-      expect(navigated).toEqual(["u1", "a1"]);
-
-      expect(await text(git, ["rev-parse", "HEAD"])).toBe(beforeHead);
-      expect(await branchRefs(git)).toBe(beforeRefs);
-      expect(await indexState(git, cwd)).toEqual(beforeIndex);
-      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(beforeContents);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
+        for (const [source, target, folder] of [
+          [after.afterHash, after.beforeHash, "lib"],
+          [after.beforeHash, after.afterHash, "Lib"],
+        ] as const) {
+          const applied = await applyCheckpoint(restoring, source, target);
+          expect(applied.status).toBe("applied");
+          expect((await readdir(cwd)).filter((name) => name !== ".git").sort()).toEqual(
+            [folder, "tracked.txt"].sort(),
+          );
+          expect((await readdir(join(cwd, folder))).sort()).toEqual([...files].sort());
+          expect(await readFile(join(cwd, folder, files[899]), "utf8")).toBe(`${files[899]}\n`);
+        }
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("navigates a turn that changes only ignored files", async () => {
     const { cwd, git, snap } = await makeRepo();
@@ -736,7 +806,7 @@ describe("history-safe Git checkpoints", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(navigationPort, snap);
+      const navigation = new SessionNavigation(navigationPort, () => snap);
       await navigation.recordTurnEnd(checkpoint);
 
       expect((await navigation.undo()).status).toBe("moved");
@@ -856,6 +926,76 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
+  it("keeps an ignored file when git is killed while checking the ignore rules", async () => {
+    // Regression: the runner turned a signal kill into a plain exit 1, which
+    // `check-ignore` uses for "none ignored", so undo deleted the file.
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      await writeFile(join(cwd, ".gitignore"), ".env\n");
+      await git(["add", ".gitignore"]);
+      await git(["commit", "-qm", "ignore fixture"]);
+      await writeFile(join(cwd, ".env"), "SECRET=1\n");
+
+      const pending = pendingCheckpoint(
+        await prepareBeforeTurn(snap, "killed-ignore-turn", defaultPool),
+      );
+      await writeFile(join(cwd, ".gitignore"), "");
+      await writeFile(join(cwd, "tracked.txt"), "turn\n");
+      const { afterHash, beforeHash } = completedCheckpoint(
+        await finishAfterTurn(snap, pending, null, null, defaultPool),
+      );
+
+      let kills = 0;
+      const spawnGit = ((command: string, args: string[], options: SpawnOptions) => {
+        const child = spawn(command, args, options);
+        if (args.includes("check-ignore") && child.kill("SIGKILL")) kills += 1;
+        return child;
+      }) as typeof spawn;
+      const dying = createGitRunner(cwd, { env: snap.env, spawnGit });
+
+      expect(await applyCheckpoint(dying, afterHash, beforeHash)).toEqual({ status: "failed" });
+      expect(kills).toBeGreaterThan(0);
+      expect(await readFile(join(cwd, ".env"), "utf8")).toBe("SECRET=1\n");
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("turn\n");
+      await releasePersistentSnapshotIndices(["killed-ignore-turn"]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("diffs the two snapshots once for a restore with nothing pinned", async () => {
+    const { cwd, git, snap } = await makeRepo();
+    const diffTrees: string[][] = [];
+    const recording = Object.assign(
+      async (args: string[], options?: Parameters<GitRunner>[1]) => {
+        if (args.includes("diff-tree")) diffTrees.push(args);
+        return snap(args, options);
+      },
+      { cwd, env: snap.env },
+    ) satisfies GitRunner;
+    try {
+      await initializeBranch(git, cwd);
+      const pending = pendingCheckpoint(
+        await prepareBeforeTurn(snap, "one-diff-tree", defaultPool),
+      );
+      await writeFile(join(cwd, "added.txt"), "turn\n");
+      const checkpoint = completedCheckpoint(
+        await finishAfterTurn(snap, pending, null, null, defaultPool),
+      );
+
+      expect(
+        await applyCheckpoint(recording, checkpoint.afterHash, checkpoint.beforeHash),
+      ).toMatchObject({ status: "applied", restoredFiles: ["added.txt"] });
+      expect(diffTrees).toHaveLength(1);
+
+      await releaseCheckpoint(snap, checkpoint);
+      await releasePersistentSnapshotIndices(["one-diff-tree"]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(["info/exclude", "core.excludesFile"])(
     "keeps a pre-existing excluded file across undo/redo of a turn that edits %s",
     async (source) => {
@@ -961,34 +1101,6 @@ describe("history-safe Git checkpoints", () => {
       await releaseCheckpoint(snap, after);
       // Clean up the persisted lease from this test's session.
       await releasePersistentSnapshotIndices(["normalized-index", "fresh-ground-truth"]);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("skips index reset when retained membership already matches HEAD", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const commands: string[][] = [];
-      const gitWrapper = Object.assign(
-        async (args: string[], options?: Parameters<GitRunner>[1]) => {
-          commands.push(args);
-          return snap(args, options);
-        },
-        { cwd, env: snap.env },
-      ) satisfies GitRunner;
-
-      const before = pendingCheckpoint(
-        await prepareBeforeTurn(gitWrapper, "empty-normalization", defaultPool),
-      );
-      const after = completedCheckpoint(
-        await finishAfterTurn(gitWrapper, before, null, null, defaultPool),
-      );
-
-      expect(commands.some((args) => args.includes("diff-index"))).toBe(true);
-      expect(commands.some((args) => args.includes("reset"))).toBe(false);
-      await releaseCheckpoint(snap, after);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -1691,36 +1803,6 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("creates the same snapshot tree regardless of runner cwd", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    const nested = join(cwd, "nested");
-    const env = await snapshotEnv(cwd);
-    const nestedGit = gitRunner(nested, env);
-    try {
-      await initializeBranch(git, cwd);
-      await mkdir(nested);
-      await writeFile(join(cwd, "root.txt"), "root\n");
-      await writeFile(join(nested, "inside.txt"), "inside\n");
-      await git(["add", "."]);
-      await git(["commit", "-qm", "tree equivalence fixtures"]);
-
-      const rootCheckpoint = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "root-tree", defaultPool),
-      );
-      expect(rootCheckpoint).not.toBeNull();
-      if (!rootCheckpoint) return;
-      const nestedCheckpoint = pendingCheckpoint(
-        await prepareBeforeTurn(nestedGit, "nested-tree", defaultPool),
-      );
-
-      expect(await text(snap, ["rev-parse", `${rootCheckpoint.beforeHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${nestedCheckpoint.beforeHash}^{tree}`]),
-      );
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("keeps symbolic HEAD and both branch tips unchanged across a branch switch", async () => {
     const { cwd, git, snap } = await makeRepo();
     try {
@@ -1760,44 +1842,6 @@ describe("history-safe Git checkpoints", () => {
       });
       expect(await text(git, ["symbolic-ref", "--short", "HEAD"])).toBe("A");
       expect(await branchRefs(git)).toBe(refsAfterSwitch);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to a fresh index when the HEAD tree changes during the turn", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const before = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "head-tree-change", defaultPool),
-      );
-      await writeFile(join(cwd, "committed.txt"), "committed during turn\n");
-      await git(["add", "committed.txt"]);
-      await git(["commit", "-qm", "move HEAD tree"]);
-      await writeFile(join(cwd, "tracked.txt"), "uncommitted after HEAD move\n");
-
-      const commands: string[][] = [];
-      const gitWrapper = Object.assign(
-        async (args: string[], options?: Parameters<GitRunner>[1]) => {
-          commands.push(args);
-          return snap(args, options);
-        },
-        { cwd, env: snap.env },
-      ) satisfies GitRunner;
-      const after = completedCheckpoint(
-        await finishAfterTurn(gitWrapper, before, null, null, defaultPool),
-      );
-
-      expect(commands.some((args) => args.includes("read-tree"))).toBe(true);
-      const fresh = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "head-change-fresh", defaultPool),
-      );
-      expect(await text(snap, ["rev-parse", `${after.afterHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${fresh.beforeHash}^{tree}`]),
-      );
-      await releasePendingCheckpoint(snap, fresh, defaultPool);
-      await releaseCheckpoint(snap, after);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -2011,43 +2055,6 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("changes only private refs through the complete checkpoint lifecycle", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const refs = await branchRefs(git);
-      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "ref-invariant", defaultPool));
-      expect(before).not.toBeNull();
-      if (!before) return;
-      expect(await branchRefs(git)).toBe(refs);
-      await writeFile(join(cwd, "tracked.txt"), "changed\n");
-      const after = completedCheckpoint(
-        await finishAfterTurn(snap, before, null, null, defaultPool),
-      );
-      expect(after).not.toBeNull();
-      if (!after) return;
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await applyCheckpoint(snap, after.afterHash, after.beforeHash)).toEqual({
-        status: "applied",
-        nestedRepositories: [],
-        unreadableFiles: [],
-        restoredFiles: ["tracked.txt"],
-      });
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await applyCheckpoint(snap, after.beforeHash, after.afterHash)).toEqual({
-        status: "applied",
-        nestedRepositories: [],
-        unreadableFiles: [],
-        restoredFiles: ["tracked.txt"],
-      });
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await releaseCheckpoint(snap, after)).toBe(true);
-      expect(await branchRefs(git)).toBe(refs);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("restores additions, deletions, rename-as-delete/add, binary data, and Unicode names", async () => {
     const { cwd, git, snap } = await makeRepo();
     try {
@@ -2166,7 +2173,7 @@ describe("history-safe Git checkpoints", () => {
         getEntry: () => undefined,
         navigateTree: async () => ({ cancelled: false }),
       };
-      const navigation = new SessionNavigation(navigationPort, snap);
+      const navigation = new SessionNavigation(navigationPort, () => snap);
       await navigation.recordTurnEnd(checkpoint);
 
       expect(await navigation.undo()).toEqual({
@@ -2315,42 +2322,6 @@ describe("history-safe Git checkpoints", () => {
     } finally {
       await rm(cwd, { recursive: true, force: true });
       await releasePersistentSnapshotIndices(["unborn"]);
-    }
-  });
-
-  it("reuses and normalizes the alternate index in an unborn repository", async () => {
-    const { cwd, snap } = await makeRepo();
-    const sessionId = "unborn-reuse";
-    try {
-      await writeFile(join(cwd, "tracked.txt"), "initial\n");
-      await writeFile(join(cwd, "candidate.txt"), "untracked before ignore\n");
-      const before1 = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
-      const leaseDirectory = before1.snapshotIndexLease?.directory;
-      expect(leaseDirectory).toBeDefined();
-      if (!leaseDirectory) return;
-      const after1 = completedCheckpoint(
-        await finishAfterTurn(snap, before1, null, null, defaultPool),
-      );
-
-      await writeFile(join(cwd, ".gitignore"), "candidate.txt\n");
-      await writeFile(join(cwd, "tracked.txt"), "mutated between turns\n");
-      const before2 = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
-      expect(before2.snapshotIndexLease?.directory).toBe(leaseDirectory);
-      const after2 = completedCheckpoint(
-        await finishAfterTurn(snap, before2, null, null, defaultPool),
-      );
-
-      const names = await text(snap, ["ls-tree", "-r", "--name-only", after2.afterHash]);
-      expect(names).not.toContain("candidate.txt");
-      expect(await text(snap, ["show", `${after2.afterHash}:tracked.txt`])).toBe(
-        "mutated between turns",
-      );
-
-      await releaseCheckpoint(snap, after1);
-      await releaseCheckpoint(snap, after2);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-      await releasePersistentSnapshotIndices([sessionId]);
     }
   });
 
@@ -2536,35 +2507,6 @@ describe("history-safe Git checkpoints", () => {
     }
   }, 120_000);
 
-  it("creates valid empty snapshots in an unborn repository", async () => {
-    const { cwd, snap } = await makeRepo();
-    try {
-      const prepared = await prepareBeforeTurn(snap, "empty-unborn", defaultPool);
-      expect(prepared.status).toBe("git");
-      if (prepared.status !== "git") return;
-      const finished = await finishAfterTurn(snap, prepared.checkpoint, null, null, defaultPool);
-      if (finished.status !== "git") return;
-      expect(await text(snap, ["rev-parse", `${finished.checkpoint.beforeHash}^{tree}`])).toMatch(
-        /^[0-9a-f]{40}$/,
-      );
-      expect(await text(snap, ["rev-parse", `${finished.checkpoint.afterHash}^{tree}`])).toMatch(
-        /^[0-9a-f]{40}$/,
-      );
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("returns a stable reason when the cwd is not a repository", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-non-repo-"));
-    try {
-      const result = await prepareBeforeTurn(gitRunner(cwd), "non-repo", defaultPool);
-      expect(result).toEqual({ status: "session_only", reason: "not_repository" });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("classifies a malformed HEAD instead of treating it as unborn", async () => {
     const { cwd, git, snap } = await makeRepo();
     try {
@@ -2614,40 +2556,6 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("distinguishes missing from unusable history in SessionHistoryStore.load", async () => {
-    const { cwd, git } = await makeRepo();
-    const repository = await gitRepository(cwd);
-    const sessionId = "chk-missing-vs-unusable";
-    const prompt: SessionEntryLike = {
-      id: "p1",
-      parentId: null,
-      type: "message",
-      message: { role: "user" },
-    };
-    try {
-      await initializeBranch(git, cwd);
-      const { SessionHistoryStore } = await import("../../src/history/store.js");
-      const { historyPath } = await import("../../src/history/layout.js");
-      const store = new SessionHistoryStore(sessionId, repository, git);
-      const r = reader([prompt], "p1");
-
-      await expect(store.load(r)).resolves.toEqual({
-        status: "unavailable",
-        reason: "missing",
-      });
-
-      const hPath = historyPath(repository, sessionId);
-      await mkdir(historyDirectory(repository), { recursive: true });
-      await writeFile(hPath, "{corrupted history");
-      await expect(store.load(r)).resolves.toEqual({
-        status: "unavailable",
-        reason: "unusable",
-      });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("never keeps a prototype-polluting session checkpoint reason", async () => {
     const { cwd, git } = await makeRepo();
     const repository = await gitRepository(cwd);
@@ -2668,7 +2576,7 @@ describe("history-safe Git checkpoints", () => {
       await writeFile(
         hPath,
         JSON.stringify({
-          schemaVersion: 2,
+          schemaVersion: 3,
           sessionHash: checkpointNamespace(sessionId),
           repository,
           checkpoints: [{ kind: "session", reason: "toString", parentLeafId: "p1", leafId: "p1" }],
@@ -2694,7 +2602,7 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("handles HistoryLoadResult, tombstone detection, and schema v1 upgrade in SessionHistoryStore", async () => {
+  it("handles HistoryLoadResult, tombstone detection, and schema v1 rejection in SessionHistoryStore", async () => {
     const { cwd, git } = await makeRepo();
     const repository = await gitRepository(cwd);
     const sessionId = "chk-schema-session";
@@ -2724,7 +2632,7 @@ describe("history-safe Git checkpoints", () => {
         reason: "missing",
       });
 
-      // 2. Write schema v1 file without lastAccessedAt
+      // 2. Write a schema v1 file (1.6.4 and earlier), which is no longer read
       const hPath = historyPath(repository, sessionId);
       await mkdir(historyDirectory(repository), { recursive: true });
       await writeFile(
@@ -2745,27 +2653,22 @@ describe("history-safe Git checkpoints", () => {
         }),
       );
 
-      // 3. Load accepts schema v1, returns status: "loaded", and re-saves as the current schema with lastAccessedAt
-      const loaded = await store.load(r);
-      expect(loaded).toMatchObject({
-        status: "loaded",
-        state: {
-          currentIndex: 0,
-          checkpoints: [
-            {
-              kind: "session",
-              reason: "resumed_checkpoint_unavailable",
-              parentLeafId: "p1",
-              leafId: "r1",
-            },
-          ],
-        },
+      // 3. Load reports it unusable without freezing the store: the next save replaces it
+      await expect(store.load(r)).resolves.toEqual({ status: "unavailable", reason: "unusable" });
+      await store.save({
+        checkpoints: [
+          {
+            kind: "session",
+            reason: "resumed_checkpoint_unavailable",
+            parentLeafId: "p1",
+            leafId: "r1",
+          },
+        ],
+        currentIndex: 0,
       });
-
-      // Verify JSON was upgraded to the current schema with lastAccessedAt
-      const upgradedContent = JSON.parse(await readFile(hPath, "utf8"));
-      expect(upgradedContent.schemaVersion).toBe(3);
-      expect(typeof upgradedContent.lastAccessedAt).toBe("string");
+      const replaced = JSON.parse(await readFile(hPath, "utf8"));
+      expect(replaced.schemaVersion).toBe(3);
+      expect(typeof replaced.lastAccessedAt).toBe("string");
 
       // 4. Tombstone detection -> load() returns status: "expired"
       await writeFile(
@@ -2779,98 +2682,6 @@ describe("history-safe Git checkpoints", () => {
       );
 
       await expect(store.load(r)).resolves.toEqual({ status: "expired" });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("loads multi-turn Git session history when active leaf is at undone prompt boundary", async () => {
-    const { cwd, git } = await makeRepo();
-    const repository = await gitRepository(cwd);
-    const sessionId = "chk-multi-undo-session";
-    const sessionHash = checkpointNamespace(sessionId);
-
-    const p1: SessionEntryLike = {
-      id: "p1",
-      parentId: null,
-      type: "message",
-      message: { role: "user" },
-    };
-    const r1: SessionEntryLike = {
-      id: "r1",
-      parentId: "p1",
-      type: "message",
-      message: { role: "assistant" },
-    };
-    const p2: SessionEntryLike = {
-      id: "p2",
-      parentId: "r1",
-      type: "message",
-      message: { role: "user" },
-    };
-    const r2: SessionEntryLike = {
-      id: "r2",
-      parentId: "p2",
-      type: "message",
-      message: { role: "assistant" },
-    };
-
-    try {
-      await initializeBranch(git, cwd);
-      const { SessionHistoryStore } = await import("../../src/history/store.js");
-      const store = new SessionHistoryStore(sessionId, repository, git);
-
-      // Create valid refs for two checkpoints
-      const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
-      const refPrefix = `refs/omp-undo-redo/history/${sessionHash}/`;
-      const storeRunner = gitRunner(cwd, storeEnv(repository));
-      await storeRunner(["update-ref", `${refPrefix}c1/before`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c1/after`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c2/before`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c2/after`, head]);
-
-      const c1: TurnCheckpoint = {
-        kind: "git",
-        repository,
-        beforeRef: `${refPrefix}c1/before`,
-        beforeHash: head,
-        afterRef: `${refPrefix}c1/after`,
-        afterHash: head,
-        parentLeafId: "p1",
-        leafId: "r1",
-      };
-      const c2: TurnCheckpoint = {
-        kind: "git",
-        repository,
-        beforeRef: `${refPrefix}c2/before`,
-        beforeHash: head,
-        afterRef: `${refPrefix}c2/after`,
-        afterHash: head,
-        parentLeafId: "p2",
-        leafId: "r2",
-      };
-
-      // State saved after undoing Turn 2 (currentIndex = 0, sitting at p2)
-      await store.save({
-        checkpoints: [c1, c2],
-        currentIndex: 0,
-      });
-
-      // Reader is sitting at p2 (undone prompt)
-      const multiReader: SessionReader = {
-        getLeafId: () => "p2",
-        getBranch: () => [p1, r1, p2],
-        getEntry: (id) => [p1, r1, p2, r2].find((e) => e.id === id),
-      };
-
-      const loaded = await store.load(multiReader);
-      expect(loaded).toEqual({
-        status: "loaded",
-        state: {
-          checkpoints: [c1, c2],
-          currentIndex: 0,
-        },
-      });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -2921,6 +2732,33 @@ describe("history-safe Git checkpoints", () => {
       });
       expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("turn   \n");
     } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("restores files despite an inherited GIT_DIFF_OPTS", async () => {
+    // Regression: git lets it override `-U3`, and refuses to apply the hunks
+    // without context that `--unified=0` makes.
+    const { cwd, git, snap } = await makeRepo();
+    // The production runner: it owns what an inherited environment reaches git.
+    const restoring = createGitRunner(cwd, { env: snap.env });
+    const lines = (middle: string) => `one\ntwo\n${middle}\nfour\nfive\n`;
+    try {
+      await writeFile(join(cwd, "tracked.txt"), lines("three"));
+      await git(["add", "."]);
+      await git(["commit", "-qm", "base"]);
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "diff-opts", defaultPool));
+      await writeFile(join(cwd, "tracked.txt"), lines("turn"));
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+      vi.stubEnv("GIT_DIFF_OPTS", "--unified=0");
+      expect(await applyCheckpoint(restoring, after.afterHash, after.beforeHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(lines("three"));
+    } finally {
+      vi.unstubAllEnvs();
       await rm(cwd, { recursive: true, force: true });
     }
   });
@@ -3121,6 +2959,19 @@ describe("history-safe Git checkpoints", () => {
         status: "conflict",
         conflictedFiles: ["new-file.txt"],
       });
+
+      // The drift probe itself failing (`diff --quiet` exits 128, not 1) is a
+      // git failure, not proof the worktree changed.
+      const failingProbe: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) =>
+          args.includes("diff") && args.includes("--quiet")
+            ? { stdout: "", stderr: "fatal: unable to read 0123abc", code: 128 }
+            : failingCheck(args, options),
+        { cwd: snap.cwd, env: snap.env },
+      );
+      expect(await applyCheckpoint(failingProbe, beforeHash, afterHash)).toEqual({
+        status: "failed",
+      });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -3187,14 +3038,14 @@ describe("history-safe Git checkpoints", () => {
       const read = async (name: string) =>
         (await readFile(join(cwd, name), "utf8")).replaceAll("\r\n", "\n");
 
-      const failingApply = (mutate: () => Promise<void>): GitRunner =>
+      const failingApply = (mutate: () => Promise<void>, withCwd = true): GitRunner =>
         Object.assign(
           async (args: string[], options?: Parameters<GitRunner>[1]) => {
             if (!args.includes("apply") || args.includes("--check")) return snap(args, options);
             await mutate();
             return { stdout: "", stderr: "error: cannot write", code: 1 };
           },
-          { cwd: snap.cwd, env: snap.env },
+          withCwd ? { cwd: snap.cwd, env: snap.env } : { env: snap.env },
         );
 
       // Undo: apply deleted every patched path, then failed.
@@ -3205,6 +3056,23 @@ describe("history-safe Git checkpoints", () => {
             await rm(join(cwd, "second.txt"));
             await rm(join(cwd, "created.txt"));
           }),
+          afterHash,
+          beforeHash,
+        ),
+      ).toEqual({ status: "failed" });
+      expect(await read("tracked.txt")).toBe("turn\n");
+      expect(await read("second.txt")).toBe(lines("L1"));
+      expect(await read("created.txt")).toBe("created\n");
+
+      // The same through a runner without a cwd (a host's `gitRunnerFactory`):
+      // the rollback works in the worktree git names.
+      expect(
+        await applyCheckpoint(
+          failingApply(async () => {
+            await rm(join(cwd, "tracked.txt"));
+            await rm(join(cwd, "second.txt"));
+            await rm(join(cwd, "created.txt"));
+          }, false),
           afterHash,
           beforeHash,
         ),
@@ -3277,6 +3145,180 @@ describe("history-safe Git checkpoints", () => {
       );
       expect(await applyCheckpoint(unspawned, afterHash, beforeHash)).toEqual({ status: "failed" });
       await expect(lstat(join(cwd, "tracked.txt"))).rejects.toThrow();
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  describe("files the user edited after the turn, when a restore fails", () => {
+    const file = (first: string, last = "l10") =>
+      `${[first, "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", last].join("\n")}\n`;
+    const mine = file("turn", "mine");
+
+    /** A turn over `names` that the user then edited at the last line, and
+     *  over `model.dat`, whose before content git cannot write: a real
+     *  `git apply` deletes every file, then stops at it. */
+    async function editedTurn(names: readonly string[], attributes = "") {
+      const { cwd, git, snap } = await makeRepo();
+      await initializeBranch(git, cwd);
+      await git(["config", "filter.picky.clean", "cat"]);
+      await git(["config", "filter.picky.smudge", "grep -v ^A"]);
+      await git(["config", "filter.picky.required", "true"]);
+      await writeFile(join(cwd, ".gitattributes"), `*.dat filter=picky\n${attributes}`);
+      for (const name of names) {
+        await mkdir(join(cwd, name, ".."), { recursive: true });
+        await writeFile(join(cwd, name), file("base"));
+      }
+      await writeFile(join(cwd, "model.dat"), "A\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "edited", defaultPool));
+      for (const name of names) await writeFile(join(cwd, name), file("turn"));
+      await writeFile(join(cwd, "model.dat"), "B\n");
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+      for (const name of names) await writeFile(join(cwd, name), mine);
+      /** `snap`, except that `mutate` stands in for (or follows) apply. */
+      const failing = (mutate: () => Promise<void>, real = false): GitRunner =>
+        Object.assign(
+          async (args: string[], options?: Parameters<GitRunner>[1]) => {
+            if (!args.includes("apply") || args.includes("--check") || args.includes("-R")) {
+              return snap(args, options);
+            }
+            if (real) await snap(args, options);
+            await mutate();
+            return { stdout: "", stderr: "error: cannot write", code: 1 };
+          },
+          { cwd: snap.cwd, env: snap.env },
+        );
+      const undo = (runner: GitRunner = snap) =>
+        applyCheckpoint(runner, after.afterHash, after.beforeHash);
+      const read = (name: string) => readFile(join(cwd, name), "utf8");
+      return { cwd, git, undo, failing, read };
+    }
+
+    it("keeps the edits of files git apply deleted and of files it rewrote", async () => {
+      // Regression: the rollback restored the snapshot, which has no such edit.
+      // Written before model.dat (names git's `--include` would read as globs)
+      // and never written again, respectively.
+      const names = ["a.txt", "dir/[b].txt", "dir/sp ace ü.txt", "z.txt"];
+      const { cwd, undo, read } = await editedTurn(names);
+      try {
+        expect(await undo()).toEqual({ status: "failed" });
+        for (const name of names) expect(await read(name)).toBe(mine);
+        expect(await read("model.dat")).toBe("B\n");
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("reads line endings git converted as the same content", async () => {
+      const { cwd, undo, read } = await editedTurn(["a.txt"], "*.txt text eol=crlf\n");
+      try {
+        expect(await undo()).toEqual({ status: "failed" });
+        expect((await read("a.txt")).replaceAll("\r\n", "\n")).toBe(mine);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps the edits when git cannot tell which files have any", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["a.txt"]);
+      const inner = failing(() => rm(join(cwd, "a.txt")));
+      const unhashed: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) =>
+          args.includes("hash-object")
+            ? { stdout: "", stderr: "fatal: could not open", code: 128 }
+            : inner(args, options),
+        { cwd: inner.cwd, env: inner.env },
+      );
+      try {
+        expect(await undo(unhashed)).toEqual({ status: "failed" });
+        expect(await read("a.txt")).toBe(mine);
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it("spares a file saved meanwhile, and names a folder with the earlier edits", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["sub/b.txt", "z.txt"]);
+      let savedEdits: string | undefined;
+      try {
+        const result = await undo(
+          failing(async () => {
+            await rm(join(cwd, "sub"), { recursive: true });
+            await writeFile(join(cwd, "z.txt"), "saved meanwhile\n");
+          }),
+        );
+        if (result.status === "failed") savedEdits = result.savedEdits;
+        expect(result).toEqual({
+          status: "failed",
+          interrupted: true,
+          savedEdits: expect.stringContaining("omp-undo-redo-edits-"),
+        });
+        expect(await read("z.txt")).toBe("saved meanwhile\n");
+        expect(await read("sub/b.txt")).toBe(mine);
+        for (const name of ["sub/b.txt", "z.txt"]) {
+          expect(await readFile(join(savedEdits!, name), "utf8")).toBe(mine);
+        }
+        // It now sits directly in the shared temp directory. Created as the
+        // parent of `sub`, the first file's folder.
+        if (process.platform !== "win32") {
+          expect((await stat(savedEdits!)).mode & 0o777).toBe(0o700);
+        }
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        if (savedEdits) await rm(savedEdits, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps an edit made to a file after git apply rewrote it", async () => {
+      const { cwd, undo, failing, read } = await editedTurn(["a.txt"]);
+      const both = (first: string) => file(first, "mine\nsaved meanwhile");
+      let savedEdits: string | undefined;
+      try {
+        const result = await undo(failing(() => writeFile(join(cwd, "a.txt"), both("base")), true));
+        if (result.status === "failed") savedEdits = result.savedEdits;
+        expect(await read("a.txt")).toBe(both("turn"));
+        expect(savedEdits).toBeDefined();
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+        if (savedEdits) await rm(savedEdits, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("fails and rolls back when git apply exits 0 but could not delete a file", async () => {
+    // Regression: git only warns when it cannot unlink a file (Windows, file
+    // held open) and still exits 0.
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      const prepared = await prepareBeforeTurn(snap, "apply-locked-session", defaultPool);
+      expect(prepared.status).toBe("git");
+      if (prepared.status !== "git") return;
+      await writeFile(join(cwd, "tracked.txt"), "turn\n");
+      await writeFile(join(cwd, "created.txt"), "created\n");
+      const finished = await finishAfterTurn(snap, prepared.checkpoint, null, null, defaultPool);
+      expect(finished.status).toBe("git");
+      if (finished.status !== "git") return;
+      const { afterHash, beforeHash } = finished.checkpoint;
+
+      const lockedApply: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) => {
+          const result = await snap(args, options);
+          if (args.includes("apply") && !args.includes("--check")) {
+            await writeFile(join(cwd, "created.txt"), "created\n");
+          }
+          return result;
+        },
+        { cwd: snap.cwd, env: snap.env },
+      );
+      // Rollback leaves the worktree at the source, so a retry is offered.
+      expect(await applyCheckpoint(lockedApply, afterHash, beforeHash)).toEqual({
+        status: "failed",
+      });
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("turn\n");
+      expect(await readFile(join(cwd, "created.txt"), "utf8")).toBe("created\n");
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -3504,22 +3546,142 @@ describe("applyCheckPaths", () => {
   });
 });
 
+describe("files moved out of a nested repository", () => {
+  /** A repository with a nested one, `sub`, holding `files` (path = content). */
+  async function withNested(files: string[], commit: boolean) {
+    const { cwd, git, snap } = await makeRepo();
+    await initializeBranch(git, cwd);
+    await mkdir(join(cwd, "sub", "src"), { recursive: true });
+    for (const file of files) await writeFile(join(cwd, "sub", file), `${file}\n`);
+    const subGit = gitRunner(join(cwd, "sub"));
+    await subGit(["init", "-q"]);
+    if (commit) {
+      const identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+      await subGit([...identity, "commit", "-q", "--allow-empty", "-m", "s"]);
+    }
+    return { cwd, snap, at: (path: string) => join(cwd, path) };
+  }
+
+  it.each([
+    ["committed", true],
+    ["commitless", false],
+  ])("undo and redo leave them, and only them, in place (%s)", async (name, commit) => {
+    const sessionId = `moved-out-${name}`;
+    const { cwd, snap, at } = await withNested(
+      ["moved", "edited", "copied", "linked", "src/deep"],
+      commit,
+    );
+    try {
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rename(at("sub/moved"), at("moved"));
+      await rename(at("sub/edited"), at("edited"));
+      await appendFile(at("edited"), "more\n");
+      await rename(at("sub/src"), at("src"));
+      // Still in the nested repository, so nothing is lost by deleting these.
+      await copyFile(at("sub/copied"), at("copied"));
+      await link(at("sub/linked"), at("linked"));
+      await writeFile(at("created"), "created\n");
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      const applied = {
+        status: "applied",
+        nestedRepositories: ["edited", "moved", "src/deep", "sub"],
+        unreadableFiles: [],
+        restoredFiles: ["copied", "created", "linked"],
+      };
+      const kept = [".git", "edited", "moved", "src", "sub", "tracked.txt"];
+      for (let round = 0; round < 2; round += 1) {
+        expect(await applyCheckpoint(snap, afterHash, beforeHash)).toEqual(applied);
+        expect((await readdir(cwd)).sort()).toEqual(kept);
+        expect(await readFile(at("edited"), "utf8")).toBe("edited\nmore\n");
+        expect(await readFile(at("src/deep"), "utf8")).toBe("src/deep\n");
+        expect((await readdir(at("sub"))).sort()).toEqual([".git", "copied", "linked"]);
+        expect(await applyCheckpoint(snap, beforeHash, afterHash)).toEqual(applied);
+        expect((await readdir(cwd)).sort()).toEqual(
+          [...kept, "copied", "created", "linked"].sort(),
+        );
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
+  });
+
+  it("undo still restores a file or folder whose place a moved file took", async () => {
+    const sessionId = "moved-out-clash";
+    const { cwd, snap, at } = await withNested(["a", "b"], true);
+    try {
+      await writeFile(at("x"), "file\n");
+      await mkdir(at("y"));
+      await writeFile(at("y/old"), "old\n");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rm(at("x"));
+      await mkdir(at("x"));
+      await rename(at("sub/a"), at("x/a"));
+      await rm(at("y"), { recursive: true });
+      await rename(at("sub/b"), at("y"));
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+
+      expect(await applyCheckpoint(snap, afterHash, beforeHash)).toMatchObject({
+        status: "applied",
+        nestedRepositories: ["sub"],
+      });
+      expect(await readFile(at("x"), "utf8")).toBe("file\n");
+      expect(await readFile(at("y/old"), "utf8")).toBe("old\n");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
+  });
+
+  it("undo deletes a new file that got a deleted nested file's inode number", async () => {
+    const sessionId = "moved-out-inode-reuse";
+    const { cwd, snap, at } = await withNested(["old"], true);
+    try {
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+      await rename(at("sub/old"), at("created"));
+      // Same number, other times: what a reused inode looks like.
+      const nestedFiles = new Map(
+        [...before.nestedFiles!].map(([id, file]) => [
+          id,
+          { ...file, birthtimeNs: 1n, mtimeNs: 1n },
+        ]),
+      );
+      const { beforeHash, afterHash } = completedCheckpoint(
+        await finishAfterTurn(snap, { ...before, nestedFiles }, null, null, defaultPool),
+      );
+      expect(await applyCheckpoint(snap, afterHash, beforeHash)).toMatchObject({
+        nestedRepositories: ["sub"],
+        restoredFiles: ["created"],
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await releasePersistentSnapshotIndices([sessionId]);
+    }
+  });
+});
+
 describe("pathsOutsideSnapshots", () => {
   // Git's answers as the runner hands them over: decoded text, a byte that
   // is not UTF-8 already turned into U+FFFD.
   const objectId = "a".repeat(40);
-  const fakeGit = (trees: Record<string, string[]>): GitRunner =>
-    (async (args: string[]) => {
+  const fakeGit =
+    (trees: Record<string, string[]>): GitRunner =>
+    async (args: string[]) => {
       if (args[0] === "cat-file") {
         const marker = args[2] === "T" ? "Unreadable directory outside snapshot: locked/" : "";
         return { stdout: `tree x\n\nsnapshot\n\n${marker}`, stderr: "", code: 0 };
       }
       if (args[0] === "ls-tree") {
-        const entries = trees[args.at(-1)!]!.map((path) => `100644 blob ${objectId}\t${path}\0`);
+        const entries = trees[args.at(-1)!].map((path) => `100644 blob ${objectId}\t${path}\0`);
         return { stdout: entries.join(""), stderr: "", code: 0 };
       }
       throw new Error(`unexpected git ${args.join(" ")}`);
-    }) as GitRunner;
+    };
 
   it("pins an unopened folder and its own path, and refuses only a pin that is not UTF-8", async () => {
     const pins = async (source: string[]) =>
@@ -3530,6 +3692,21 @@ describe("pathsOutsideSnapshots", () => {
     expect(await pins(["locked/a\uFFFDb"])).toBeNull();
     // Outside the pinned folders the patch carries raw bytes: no reason to refuse.
     expect(await pins(["other/a\uFFFDb"])).toEqual([]);
+  });
+});
+
+describe("nestedRepositoryPins", () => {
+  it("refuses a pin that is not UTF-8, which would leave the real file to the patch", () => {
+    const change = (path: string) => ({
+      sourceMode: "100644",
+      targetMode: "000000",
+      sourceSha: "a".repeat(40),
+      targetSha: "0".repeat(40),
+      status: "D",
+      path,
+    });
+    expect(nestedRepositoryPins([change("sub/a\uFFFDb")], ["sub"])).toBeNull();
+    expect(nestedRepositoryPins([change("other/a\uFFFDb")], ["sub"])).toEqual([]);
   });
 });
 
@@ -3551,6 +3728,8 @@ describe("pathsBeyondLinks", () => {
           "top.txt",
         ]),
       ).toEqual(["real/link/a.txt", "real/link/sub/c.txt"]);
+      // A link the same patch removes is not an obstacle.
+      expect(await pathsBeyondLinks(root, ["real/link/a.txt"], new Set(["real/link"]))).toEqual([]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

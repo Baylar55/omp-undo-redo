@@ -10,7 +10,7 @@ Thanks for helping improve OMP Undo/Redo. Contributions should preserve the narr
 
 ## Development
 
-Use Node.js 20 or newer. Install dependencies with `npm ci --ignore-scripts`, matching CI. The `@oh-my-pi/pi-coding-agent` dev dependency is used for types only, and its install scripts fetch native `onnxruntime-node` binaries the build and tests never load. Its exact `puppeteer-core` pin pulled in a vulnerable `zod` (GHSA-mrhx-c7xc-m3w5), so `overrides` in `package.json` lifts it to `^25.13.0`; remove that override once a pi-coding-agent release pins `puppeteer-core` 25.13.0 or newer.
+Use Node.js 22.13 or newer. Install dependencies with `npm ci --ignore-scripts`, matching CI. The `@oh-my-pi/pi-coding-agent` dev dependency is used for types only, and its install scripts fetch native `onnxruntime-node` binaries the build and tests never load.
 
 Use the existing scripts in `package.json`. Keep source changes under `src/` and tests under `test/`, which mirrors the source layout.
 
@@ -28,6 +28,7 @@ Follow [`RELEASE.md`](./RELEASE.md) for version changes, protected-branch integr
 - Add or update deterministic tests for new observable behavior.
 - Keep `/undo` and `/redo` semantics and their documented limitations accurate.
 - Keep documentation and `CHANGELOG.md` consistent with the implementation.
+- Write one sentence per change in `CHANGELOG.md`, about what the user notices. The cause, the fix and measurements go in the pull request; steps the user must take go in `docs/troubleshooting.md`, linked from the entry.
 - Ensure CI passes and request review from a maintainer.
 
 By participating, you agree to follow the [Code of Conduct](./CODE_OF_CONDUCT.md). Security issues must follow [SECURITY.md](./SECURITY.md), not the public issue tracker.

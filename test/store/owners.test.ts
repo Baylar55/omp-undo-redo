@@ -9,11 +9,16 @@ import {
   parseCheckpointOwnerRef,
 } from "../../src/store/owners.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
-import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
+import { finishAfterTurn } from "../../src/snapshot/capture.js";
 import { SessionNavigation } from "../../src/session/navigation.js";
 import type { GitRepository, GitRunner, NavigationPort } from "../../src/types.js";
-import { gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
+import {
+  defaultPool,
+  gitRepository,
+  prepareBeforeTurn,
+  privateRefs,
+  snapshotEnv,
+} from "../helpers/index.js";
 import { HISTORY_REF_ROOT } from "../../src/store/refs.js";
 import { storeEnv } from "../../src/store/git-store.js";
 import { resolvePersistentHostId, resolveRuntimeScope } from "../../src/store/host-identity.js";
@@ -369,6 +374,39 @@ describe("checkpoint owner boundaries", () => {
     await rm(commonDir, { recursive: true, force: true });
   });
 
+  it("leaves no ref lock behind when another git holds packed-refs.lock", async () => {
+    // The deletion's timeout equalled git's own 1 s wait for packed-refs.lock,
+    // so git was killed holding `<ref>.lock`, which blocked that ref for good.
+    const { cwd, commonDir, git, repository } = await makeRepository();
+    const ownersDir = join(commonDir, "omp-undo-redo", "owners");
+    const ref = `refs/omp-undo-redo/v2/${ownerA}/${compactId}/before`;
+    const packedLock = join(commonDir, "packed-refs.lock");
+    try {
+      await mkdir(ownersDir, { recursive: true });
+      await writeFile(join(ownersDir, `${ownerA}.json`), lease(ownerA, hostA, 9999));
+      expect((await git(["update-ref", ref, "HEAD"])).code).toBe(0);
+      await writeFile(packedLock, "");
+      const registry = new CheckpointOwnerRegistry({
+        ownerId: ownerB,
+        hostIdentity: { id: hostA, persistent: true },
+        hostname: "test-host",
+        runtimeScope,
+        probePid: () => {
+          throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        },
+        shutdownWaitMs: 15_000,
+      });
+      expect(await registry.ensureInitialized(repository, git)).toBe("v2");
+      await registry.shutdown();
+      await expect(stat(join(commonDir, `${ref}.lock`))).rejects.toMatchObject({ code: "ENOENT" });
+      // Kept for the next launch, which can now delete it.
+      expect((await git(["show-ref", "--verify", ref])).code).toBe(0);
+      expect(await readFile(join(ownersDir, `${ownerA}.json`), "utf8")).toContain(ownerA);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
   it("reaps only v2 owner refs and preserves legacy and future versions", async () => {
     const { cwd, commonDir, git, repository } = await makeRepository();
     const ownersDir = join(commonDir, "omp-undo-redo", "owners");
@@ -471,7 +509,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
 
       const restored = { status: "moved", files: "restored", restoredFiles: ["tracked.txt"] };
@@ -544,7 +582,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
 
       const hole = { status: "moved", files: "unavailable", reason: "checkpoint_removed" };
@@ -598,7 +636,7 @@ describe("checkpoint owner boundaries", () => {
           return { cancelled: false };
         },
       };
-      const navigation = new SessionNavigation(port, git);
+      const navigation = new SessionNavigation(port, () => git);
       await navigation.recordTurnEnd(finished.checkpoint);
       expect((await navigation.undo()).status).toBe("moved");
       expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("before\n");
@@ -673,7 +711,7 @@ describe("checkpoint owner boundaries", () => {
             return { cancelled: false };
           },
         };
-        const navigation = new SessionNavigation(port, git);
+        const navigation = new SessionNavigation(port, () => git);
         await navigation.recordTurnEnd(retained);
         expect(await navigation.undo()).toEqual({
           status: "moved",

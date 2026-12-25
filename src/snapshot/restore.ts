@@ -1,14 +1,20 @@
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
+import { withRetry } from "../infra/async.js";
+import { HELD_OPEN_RETRY, heldOpen, renameWithRetry } from "../infra/fs.js";
+import type { TreeChange } from "../infra/git-parse.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
+import { readTree } from "../store/git-store.js";
 import { autocrlfSetting, autocrlfOffConfig } from "./markers.js";
 import {
   pathsOutsideSnapshots,
   RESTORE_TIMEOUT_MS,
   shieldIgnoredPaths,
+  nestedRepositoryPins,
   pinnedTree,
   treeChanges,
   isApplied,
@@ -16,14 +22,14 @@ import {
   misplacedHunkPaths,
   pathsBeyondLinks,
 } from "./restore-scope.js";
-import type { TreeChange } from "./restore-scope.js";
 
-/** `nestedRepositories` and `unreadableFiles`: paths whose contents the
- *  restore could not touch, relative to the worktree root (see
- *  `pathsOutsideSnapshots`). `restoredFiles`: every path the restore wrote,
- *  created or deleted, relative to the worktree root. The snapshots cover the
- *  whole worktree, so this includes edits made during the turn by anyone
- *  else (an editor, another process), not only the agent's.
+/** `nestedRepositories` (with the files the turn moved out of one) and
+ *  `unreadableFiles`: paths whose contents the restore could not touch,
+ *  relative to the worktree root (see `pathsOutsideSnapshots`).
+ *  `restoredFiles`: every path the restore wrote, created or deleted, relative
+ *  to the worktree root. The snapshots cover the whole worktree, so this
+ *  includes edits made during the turn by anyone else (an editor, another
+ *  process), not only the agent's.
  *  `conflictedFiles`: the paths `git apply --check` refused or would have
  *  patched in the wrong place (see `misplacedHunkPaths`), relative to the
  *  worktree root; empty when its output named none. `linkedFiles`: the paths
@@ -39,8 +45,9 @@ export type CheckpointApplyResult =
   | { status: "conflict"; conflictedFiles: string[] }
   | { status: "linked"; linkedFiles: string[] }
   /** `interrupted`: `git apply` wrote, and the worktree is not back where
-   *  `sourceHash` applies: files may sit between the snapshots. */
-  | { status: "failed"; interrupted?: true };
+   *  `sourceHash` applies: files may sit between the snapshots. `savedEdits`:
+   *  see `ManualRestore`. */
+  | { status: "failed"; interrupted?: true; savedEdits?: string };
 
 /** Restores `targetHash`'s content over a worktree that currently matches
  *  `sourceHash`, via a patch instead of a checkout so the index is untouched.
@@ -64,7 +71,7 @@ export async function applyCheckpoint(
   // Read first: failing after the patch landed would misreport a restore.
   const outside = await pathsOutsideSnapshots(git, sourceHash, targetHash, ownedPaths);
   if (!outside) return { status: "failed" };
-  const { nestedRepositories, unreadablePins, keptPins } = outside;
+  const { nestedRepositories, movedOutFiles, filePins, keptPins } = outside;
   // A folder keeps its trailing "/", so the report tells it from a file.
   const unreadableFiles = [...outside.unreadableFiles, ...outside.unreadableDirectories].sort();
   let config: string[] = [];
@@ -77,16 +84,22 @@ export async function applyCheckpoint(
     git,
     sourceHash,
     targetHash,
-    [...unreadablePins, ...keptPins],
+    [...filePins, ...keptPins],
+    nestedRepositories,
     ownedPaths,
     config,
     checkOnly,
   );
   if (applied === "failed") return { status: "failed" };
-  if (applied === "interrupted") return { status: "failed", interrupted: true };
+  if ("interrupted" in applied) return { status: "failed", ...applied };
   if ("conflictedFiles" in applied) return { status: "conflict", ...applied };
   if ("linkedFiles" in applied) return { status: "linked", ...applied };
-  return { status: "applied", nestedRepositories, unreadableFiles, ...applied };
+  return {
+    status: "applied",
+    nestedRepositories: [...nestedRepositories, ...movedOutFiles].sort(),
+    unreadableFiles,
+    ...applied,
+  };
 }
 
 /** `git apply` without an index first deletes every path it modifies, then
@@ -95,9 +108,10 @@ export async function applyCheckpoint(
  *  apply did, from `sourceHash` through a scratch index: paths it removed,
  *  paths it wrote (content equals the target blob), paths it left empty (a
  *  failed smudge filter) and paths it created (content equals the target
- *  blob). A path still holding other content is left alone: `apply --check`
- *  accepts drift outside the hunks, and overwriting it would destroy that
- *  edit; a file created at an added path after `apply --check` makes apply
+ *  blob). `changes` leaves out the files the user had edited, which
+ *  `sourceHash` does not hold (see `restoreEditedFiles`). A path still holding
+ *  other content is left alone: overwriting it would destroy an edit saved
+ *  since; a file created at an added path after `apply --check` makes apply
  *  fail before writing anything, and deleting it would destroy that file.
  *  The hash and the checkout run with apply's `config`, so they convert
  *  exactly as apply did (clean filters, CRLF under `core.autocrlf` for
@@ -108,14 +122,12 @@ export async function applyCheckpoint(
  *  window cannot be locked, so an edit landing inside it is overwritten. */
 async function rollbackPartialApply(
   git: GitRunner,
+  worktree: string,
   sourceHash: string,
   changes: readonly TreeChange[],
   directory: string,
   config: readonly string[],
 ): Promise<void> {
-  const worktree = git.cwd;
-  if (!worktree) return;
-  const timeoutMs = RESTORE_TIMEOUT_MS;
   const restore: string[] = [];
   const remove: string[] = [];
   const written = new Map<string, string>();
@@ -164,12 +176,131 @@ async function rollbackPartialApply(
 
   const env: Record<string, string> = { GIT_INDEX_FILE: join(directory, "rollback-index") };
   if (git.env?.GIT_DIR) env.GIT_WORK_TREE = worktree;
-  if ((await invoke(git, ["read-tree", sourceHash], { env })).code !== 0) return;
+  if (!(await readTree(git, sourceHash, env))) return;
   await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
     env,
     stdin: restore.map((path) => `${path}\0`).join(""),
-    timeoutMs,
+    timeoutMs: RESTORE_TIMEOUT_MS,
   });
+}
+
+/** Copies each file of `changes` that holds edits of the user's own on top of
+ *  `sourceHash` to its path under `directory`, and returns those paths: a
+ *  failed `git apply` can leave them deleted, and no snapshot has the edits.
+ *  Only a file modified in place can be edited and still pass `apply --check`.
+ *  `exact`: see `exactRestorePaths`; null copies every modified file. Throws
+ *  when a copy fails. */
+async function copyEditedFiles(
+  worktree: string,
+  changes: readonly TreeChange[],
+  exact: readonly string[] | null,
+  directory: string,
+): Promise<string[]> {
+  const unedited = new Set(exact);
+  const edited: string[] = [];
+  for (const { sourceMode, targetMode, path } of changes) {
+    if (!sourceMode.startsWith("100") || !targetMode.startsWith("100")) continue;
+    if (unedited.has(path)) continue;
+    const copy = join(directory, path);
+    await mkdir(dirname(copy), { recursive: true, mode: 0o700 });
+    try {
+      await copyFile(join(worktree, path), copy, constants.COPYFILE_EXCL);
+      edited.push(path);
+    } catch (error) {
+      // Deleted since the check, so apply stops at its own; or a name that is
+      // not UTF-8, which only git can open.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return edited;
+}
+
+/** Puts the `edited` files back as their copies under `directory` hold them
+ *  after a failed `git apply`. A missing or empty one is copied back. One
+ *  apply wrote holds the target's hunks among the user's edits: the reverse
+ *  patch takes them out, and refuses a file the user saved over instead.
+ *  Returns false when a file still differs from its copy. */
+async function restoreEditedFiles(
+  git: GitRunner,
+  worktree: string,
+  edited: readonly string[],
+  directory: string,
+  patchPath: string,
+  applyArgs: readonly string[],
+): Promise<boolean> {
+  // Line endings aside: git writes the ones the attributes ask for.
+  const text = async (path: string) => (await readFile(path, "latin1")).replaceAll("\r\n", "\n");
+  let restored = true;
+  for (const path of edited) {
+    const file = join(worktree, path);
+    const copy = join(directory, path);
+    const isBack = async () => {
+      const present = await lstat(file).catch(() => null);
+      if (present && !present.isFile()) return false;
+      if (present && present.size > 0) return (await text(file)) === (await text(copy));
+      // Apply also removes a folder its deletions emptied.
+      await mkdir(dirname(file), { recursive: true });
+      await withRetry(() => copyFile(copy, file), HELD_OPEN_RETRY, heldOpen);
+      return true;
+    };
+    try {
+      if (await isBack()) continue;
+      const include = `--include=${path.replace(/[\\*?[]/g, "\\$&")}`;
+      await invoke(git, [...applyArgs, "-R", include, patchPath], {
+        timeoutMs: RESTORE_TIMEOUT_MS,
+      });
+      if (await isBack()) continue;
+    } catch (error) {
+      debugLog({ event: "restore-edited-file-failed", path, error: String(error) });
+    }
+    restored = false;
+  }
+  return restored;
+}
+
+/** The permissions of each file of `changes` on disk, by path. Git writes
+ *  every file it restores anew, with the default ones, and records only the
+ *  executable bit: a private key would come back readable by other users. */
+async function filePermissions(
+  worktree: string,
+  changes: readonly TreeChange[],
+): Promise<Map<string, number>> {
+  const permissions = new Map<string, number>();
+  await Promise.all(
+    changes.map(async ({ path }) => {
+      const stats = await lstat(join(worktree, path)).catch(() => null);
+      if (stats?.isFile()) permissions.set(path, stats.mode & 0o777);
+    }),
+  );
+  return permissions;
+}
+
+/** Gives the files of `changes` their `permissions` back, once the restore
+ *  wrote (`applied`: with the executable bit the restore changed) or was rolled
+ *  back. Best effort, and never through a symlink now in a file's place.
+ *  shortcut: until then other users can read the file for an instant; closing
+ *  that gap takes a umask of its own for the git child. */
+async function restorePermissions(
+  worktree: string,
+  changes: readonly TreeChange[],
+  permissions: ReadonlyMap<string, number>,
+  applied: boolean,
+): Promise<void> {
+  await Promise.all(
+    changes.map(async ({ path, sourceMode, targetMode }) => {
+      let mode = permissions.get(path);
+      if (mode === undefined) return;
+      if (applied && sourceMode === "100644" && targetMode === "100755")
+        mode |= (mode & 0o444) >> 2;
+      if (applied && sourceMode === "100755" && targetMode === "100644") mode &= ~0o111;
+      const file = join(worktree, path);
+      const stats = await lstat(file).catch(() => null);
+      if (!stats?.isFile() || (stats.mode & 0o777) === mode) return;
+      await chmod(file, mode).catch((error: unknown) =>
+        debugLog({ event: "restore-permissions-failed", path, error: String(error) }),
+      );
+    }),
+  );
 }
 
 /** Paths of `expected` whose worktree file, hashed under `config` and the
@@ -273,12 +404,13 @@ async function caseTwinCreations(
  *  user re-indented and silently writes the old whitespace back over them.
  *  `config`: `-c` args for every command that reads or writes
  *  worktree files (see `applyCheckpoint`). `pins`: `--index-info -z` entries
- *  applied over `targetHash`. */
+ *  applied over `targetHash`, as are those of `nestedRepositoryPins`. */
 async function applyPatch(
   git: GitRunner,
   sourceHash: string,
   targetHash: string,
   pins: readonly string[],
+  nestedRepositories: readonly string[],
   ownedPaths: readonly string[],
   config: readonly string[],
   checkOnly: boolean,
@@ -286,20 +418,30 @@ async function applyPatch(
   | { restoredFiles: string[] }
   | { conflictedFiles: string[] }
   | { linkedFiles: string[] }
+  | { interrupted: true; savedEdits?: string }
   | "failed"
-  | "interrupted"
 > {
   let tempDirectory: string | null = null;
   try {
     tempDirectory = await mkdtemp(join(tmpdir(), "omp-undo-redo-patch-"));
     const patchPath = join(tempDirectory, "checkpoint.patch");
     const restore = { timeoutMs: RESTORE_TIMEOUT_MS };
-    const ignoredPins = await shieldIgnoredPaths(git, sourceHash, targetHash, tempDirectory);
+    const targetChanges = await treeChanges(git, sourceHash, targetHash);
+    if (!targetChanges) return "failed";
+    const ignoredPins = await shieldIgnoredPaths(
+      git,
+      sourceHash,
+      targetHash,
+      targetChanges,
+      tempDirectory,
+    );
     if (!ignoredPins) return "failed";
+    const nestedPins = nestedRepositoryPins(targetChanges, nestedRepositories);
+    if (!nestedPins) return "failed";
     const effectiveTarget = await pinnedTree(
       git,
       targetHash,
-      [...ignoredPins, ...pins],
+      [...ignoredPins, ...pins, ...nestedPins],
       tempDirectory,
     );
     if (!effectiveTarget) return "failed";
@@ -322,10 +464,12 @@ async function applyPatch(
       "--dst-prefix=b/",
       "--exit-code",
       "--binary",
-      sourceHash,
-      effectiveTarget,
     ];
-    const diff = await invoke(git, [...diffArgs, `--output=${patchPath}`], restore);
+    const diff = await invoke(
+      git,
+      [...diffArgs, `--output=${patchPath}`, sourceHash, effectiveTarget],
+      restore,
+    );
     // A killed or unspawnable child also exits 1, which is `--exit-code`'s
     // "there were differences": without this the truncated patch `--output`
     // already wrote would be applied and reported as a complete restore.
@@ -333,7 +477,11 @@ async function applyPatch(
     if (diff.code === 0) return { restoredFiles: [] };
     if (diff.code !== 1) return "failed";
     // Listed before applying: failing after the patch landed would misreport.
-    const changes = await treeChanges(git, sourceHash, effectiveTarget);
+    // Without pins the target is unchanged and already listed.
+    const changes =
+      effectiveTarget === targetHash
+        ? targetChanges
+        : await treeChanges(git, sourceHash, effectiveTarget);
     if (!changes) return "failed";
     const restoredFiles = changes.filter(isApplied).map((change) => change.path);
     // Before `--check` too: recovery's check-only probe must not call such a
@@ -347,28 +495,38 @@ async function applyPatch(
       worktree = top.code === 0 && !top.error ? outputLines(top.stdout)[0] : "";
       if (!worktree) return "failed";
     }
-    const linked = await pathsBeyondLinks(worktree, restoredFiles);
+    const removedLinks = new Set(
+      changes
+        .filter((change) => change.sourceMode === "120000" && change.targetMode !== "120000")
+        .map((change) => change.path),
+    );
+    const linked = await pathsBeyondLinks(worktree, restoredFiles, removedLinks);
     if (linked.length > 0) return { linkedFiles: linked };
     // A case-insensitive file system serves a case-only rename's old file
     // under the new name, so `git apply` (which checks every created path
     // before deleting anything) reports it as "already exists". Those
     // creations go to a second patch applied once the first has deleted the
     // old file; checking only the first is complete: the created path is
-    // the old file, whose deletion it checks.
+    // the old file, whose deletion it checks. The two patches meet at a tree
+    // without the creations, built over stdin: listed as pathspecs, those of a
+    // renamed folder overrun Windows' 32K command line.
     const deferred = await caseTwinCreations(worktree, changes);
     let createPath: string | null = null;
     if (deferred.length > 0) {
       createPath = join(tempDirectory, "case-renames.patch");
-      for (const [output, magic] of [
-        [patchPath, "top,exclude,literal"],
-        [createPath, "top,literal"],
+      const removal = `0 ${"0".repeat(sourceHash.length)}`;
+      const middle = await pinnedTree(
+        git,
+        effectiveTarget,
+        deferred.map((path) => `${removal}\t${path}\0`),
+        tempDirectory,
+      );
+      if (!middle) return "failed";
+      for (const [output, from, to] of [
+        [patchPath, sourceHash, middle],
+        [createPath, middle, effectiveTarget],
       ] as const) {
-        const pathspecs = deferred.map((path) => `:(${magic})${path}`);
-        const split = await invoke(
-          git,
-          [...diffArgs, `--output=${output}`, "--", ...pathspecs],
-          restore,
-        );
+        const split = await invoke(git, [...diffArgs, `--output=${output}`, from, to], restore);
         if (split.error || split.code !== 1) return "failed";
       }
     }
@@ -413,8 +571,7 @@ async function applyPatch(
       // warning per file. The extension's own directories are left out: their
       // files drift every turn, and an old snapshot holding them would always
       // read as a conflict.
-      const seeded = await invoke(git, ["read-tree", sourceHash], { env: probeEnv });
-      if (seeded.error || seeded.code !== 0) return "failed";
+      if (!(await readTree(git, sourceHash, probeEnv))) return "failed";
       const tracked = await invoke(
         git,
         [
@@ -436,9 +593,10 @@ async function applyPatch(
         ],
         { env: probeEnv, timeoutMs: RESTORE_TIMEOUT_MS },
       );
-      if (tracked.error) return "failed";
+      // `diff --quiet` exits 1 on differences; anything else non-zero is git failing (missing object, unreadable file).
+      if (tracked.error || (tracked.code !== 0 && tracked.code !== 1)) return "failed";
       const conflict = { conflictedFiles: applyCheckPaths(check.stderr) };
-      if (tracked.code !== 0) return conflict;
+      if (tracked.code === 1) return conflict;
       if (check.stderr.includes("already exists in working directory")) return conflict;
       return "failed";
     }
@@ -464,18 +622,33 @@ async function applyPatch(
     // edit landing between the hash and the checkout is overwritten.
     // ponytail: a drifted file keeps the source's conversion; re-convert the
     // merged blob (`apply --cached` on a scratch index) if that ever matters.
-    const reconvert = restoredFiles.some((path) => ATTRIBUTES_FILE.test(path))
-      ? await exactRestorePaths(git, changes, config)
-      : [];
+    const exact = await exactRestorePaths(git, changes, config);
+    const reconvert = restoredFiles.some((path) => ATTRIBUTES_FILE.test(path)) ? exact : [];
     if (!reconvert) return "failed";
     const targetEnv: Record<string, string> = {
       GIT_INDEX_FILE: join(tempDirectory, "target-index"),
     };
     if (git.env?.GIT_DIR) targetEnv.GIT_WORK_TREE = worktree;
     if (reconvert.length > 0) {
-      const seeded = await invoke(git, ["read-tree", effectiveTarget], { env: targetEnv });
-      if (seeded.error || seeded.code !== 0) return "failed";
+      if (!(await readTree(git, effectiveTarget, targetEnv))) return "failed";
     }
+    const editsDirectory = join(tempDirectory, "edits");
+    const edited = await copyEditedFiles(worktree, changes, exact, editsDirectory);
+    const permissions = await filePermissions(worktree, changes);
+    // The manual steps an interrupted restore is reported with put every file
+    // at the source, so the copies outlive it: moved to a name the startup
+    // sweep leaves alone or, failing that, left where they are.
+    const interrupted = async (): Promise<{ interrupted: true; savedEdits?: string }> => {
+      if (edited.length === 0) return { interrupted: true };
+      const kept = join(tmpdir(), `omp-undo-redo-edits-${randomUUID()}`);
+      try {
+        await renameWithRetry(editsDirectory, kept);
+        return { interrupted: true, savedEdits: kept };
+      } catch {
+        tempDirectory = null;
+        return { interrupted: true, savedEdits: editsDirectory };
+      }
+    };
     const applyArgs = [...config, "apply", "--whitespace=nowarn", "--no-ignore-whitespace"];
     let applied = await invoke(git, [...applyArgs, patchPath], restore);
     // Never spawned, so nothing was written: no rollback (see below).
@@ -499,27 +672,77 @@ async function applyPatch(
         return { conflictedFiles: check.error ? [] : applyCheckPaths(check.stderr) };
       }
     }
+    // `git apply` only warns, and still exits 0, when it cannot unlink a file
+    // (on Windows one another process holds open), so a deletion is verified
+    // on disk (`D` only: a typechange is no plain unlink). A deleted path
+    // whose case twin was served as the same file (`deferred`) is skipped: a
+    // case-insensitive file system shows the new file under the old name.
+    // A directory in its place is not the deleted file (the same patch
+    // recreated the path as a folder), and a path below a link the patch
+    // created reads through that link: neither is checked.
+    // Any error but "no such path" counts as still there: unknown is not gone.
+    const twinned = new Set(deferred.map((path) => path.toLowerCase()));
+    const createdLinks = new Set(
+      changes.filter((change) => change.targetMode === "120000").map((change) => change.path),
+    );
+    const belowCreatedLink = (path: string) => {
+      for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) {
+        if (createdLinks.has(path.slice(0, end))) return true;
+      }
+      return false;
+    };
+    let lingering = false;
     if (applied.code === 0) {
-      if (reconvert.length === 0) return { restoredFiles };
-      // Without stat data in the index every path is rewritten.
-      const checkout = await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
-        env: targetEnv,
-        stdin: reconvert.map((path) => `${path}\0`).join(""),
-        ...restore,
-      });
-      return !checkout.error && checkout.code === 0 ? { restoredFiles } : "interrupted";
+      for (const { path, status } of changes.filter(isApplied)) {
+        if (status !== "D" || twinned.has(path.toLowerCase()) || belowCreatedLink(path)) continue;
+        const gone = await lstat(join(worktree, path)).then(
+          (stats) => stats.isDirectory(),
+          (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR",
+        );
+        if (!gone) {
+          debugLog({ event: "restore-lingering", path });
+          lingering = true;
+          break;
+        }
+      }
     }
-    await rollbackPartialApply(git, sourceHash, changes, tempDirectory, config).catch(
+    if (applied.code === 0 && !lingering) {
+      let complete = true;
+      if (reconvert.length > 0) {
+        // Without stat data in the index every path is rewritten.
+        const checkout = await invoke(git, [...config, "checkout-index", "-f", "-z", "--stdin"], {
+          env: targetEnv,
+          stdin: reconvert.map((path) => `${path}\0`).join(""),
+          ...restore,
+        });
+        complete = !checkout.error && checkout.code === 0;
+      }
+      await restorePermissions(worktree, changes, permissions, true);
+      return complete ? { restoredFiles } : await interrupted();
+    }
+    const editedPaths = new Set(edited);
+    const unedited = changes.filter((change) => !editedPaths.has(change.path));
+    await rollbackPartialApply(git, worktree, sourceHash, unedited, tempDirectory, config).catch(
       (error: unknown) => debugLog({ event: "restore-rollback-failed", error: String(error) }),
     );
+    const editsBack = await restoreEditedFiles(
+      git,
+      worktree,
+      edited,
+      editsDirectory,
+      patchPath,
+      applyArgs,
+    );
+    await restorePermissions(worktree, changes, permissions, false);
     // Where the check above passed again: the worktree is back at the source
     // (edits outside the hunks aside), so a retry is all the user needs.
     const back = await invoke(git, [...checkArgs, patchPath], checkOptions);
-    return !back.error && back.code === 0 ? "failed" : "interrupted";
+    return editsBack && !back.error && back.code === 0 ? "failed" : await interrupted();
   } catch (error) {
     debugLog({ event: "restore-failed", error: String(error) });
-    // Nothing from `git apply` on can throw (`invoke` returns its errors, the
-    // rollback is caught), so an exception here means nothing was written.
+    // Nothing from `git apply` on can throw (`invoke` returns its errors; both
+    // rollbacks and every `chmod` are caught), so an exception here means
+    // nothing was written.
     return "failed";
   } finally {
     if (tempDirectory !== null) {

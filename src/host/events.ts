@@ -32,31 +32,35 @@ export function registerEvents(
   // `session_switch` and `session_branch` are OMP's. Pi has only the
   // pre-events (`session_before_switch`, and `session_before_fork` for a
   // fork); after them it shuts this copy down and starts a new one.
-  const adoptSwitchedSession = (_event: unknown, ctx: AnyContext) =>
-    track(() => registry.adoptSwitchedSession(ctx), services.activeOperations);
+  const adoptSwitchedSession = (ctx: AnyContext, cutsOffRun: boolean) =>
+    track(() => registry.adoptSwitchedSession(ctx, cutsOffRun), services.activeOperations);
   // OMP's types lack Pi's event names (OMP never emits them); the handler
   // shape is the same.
   const untypedPi = pi as unknown as { on(event: string, handler: typeof settle): void };
   const onPiOnly = (event: string, handler: typeof settle) => untypedPi.on(event, handler);
   pi.on("session_before_switch", leaveSession);
-  pi.on("session_switch", adoptSwitchedSession);
+  pi.on("session_switch", (event, ctx) => adoptSwitchedSession(ctx, event.reason !== "fork"));
   pi.on("session_before_branch", leaveSession);
   onPiOnly("session_before_fork", leaveSession);
-  pi.on("session_branch", adoptSwitchedSession);
+  pi.on("session_branch", (_event, ctx) => adoptSwitchedSession(ctx, false));
 
   pi.on("before_agent_start", (_event, ctx) =>
     track(() => registry.beforeAgentStart(ctx), services.activeOperations),
   );
 
-  pi.on("agent_start", registry.agentStart);
+  pi.on("agent_start", (_event, ctx) =>
+    track(() => registry.agentStart(ctx), services.activeOperations),
+  );
 
   // Every tool (built-in, custom, MCP, subagent) passes through the host's
   // `tool_call` gate before executing. Returning undefined never blocks it.
   pi.on("tool_call", (_event, ctx) => registry.toolCall(ctx));
 
   // `willContinue` (OMP): the host already scheduled a retry or continuation,
-  // which is not a settle; the turn stays open for its edits. Under Pi any
-  // `agent_end` may be followed by one, so the turn always stays open.
+  // or a background job or subagent still runs. Not a settle: the turn stays
+  // open for its edits (and takes in the user's meanwhile, see the README).
+  // Under Pi any `agent_end` may be followed by a continuation, so the turn
+  // always stays open.
   pi.on("agent_end", (event, ctx) =>
     track(
       () => registry.agentEnd(ctx, event.willContinue === true || services.flags.runsEndAtSettle),
@@ -66,11 +70,9 @@ export function registerEvents(
   // Pi 0.80.4+: the run is over. Ends the turn its last `agent_end` held; a
   // no-op otherwise. Pi aborts and waits for it before `session_shutdown`
   // (quit, switch, fork), so the turn is recorded before shutdown.
-  // ponytail: older Pi never emits it; the next prompt, command or navigation
-  // ends the held turn, but quitting first loses it (shutdown sets `closing`,
-  // and the finalize then releases the checkpoint). Settling inside shutdown
-  // needs room in its 1.5 s budget for the after-snapshot.
+  // Older Pi never emits it; the next prompt, command or navigation ends the
+  // held turn, or else the shutdown does.
   onPiOnly("agent_settled", settle);
 
-  pi.on("session_shutdown", (event) => registry.shutdown(leavesSessionOnShutdown(event)));
+  pi.on("session_shutdown", (event, ctx) => registry.shutdown(ctx, leavesSessionOnShutdown(event)));
 }

@@ -1,7 +1,6 @@
 import type {
+  ActionId,
   GitCheckpoint,
-  GitRepository,
-  GitRunner,
   GitRunnerFactory,
   ManualRestore,
   NavigationPort,
@@ -18,6 +17,7 @@ import { checkpointRefsIntact, releaseCheckpoints } from "../snapshot/checkpoint
 import { applyCheckpoint } from "../snapshot/restore.js";
 import type { CheckpointApplyResult } from "../snapshot/restore.js";
 import { landsOnParent } from "../host-contract.js";
+import { logFailure } from "../infra/debug-log.js";
 
 type ExpectedTreeNavigation = {
   /** Every leaf the host may land on for this target. */
@@ -44,39 +44,20 @@ export class SessionNavigation {
   private currentIndex = -1;
   private navigateTree: NavigationPort["navigateTree"] = async () => ({ cancelled: true });
   private expectedTreeNavigation: ExpectedTreeNavigation | null = null;
-  private readonly gitForRepository: GitRunnerFactory;
   private navigationTail: Promise<void> = Promise.resolve();
+  private restoreTail: Promise<void> = Promise.resolve();
   private stateChanged: (state: NavigationState) => Promise<void>;
   private readonly applyGit: ApplyCheckpoint;
   private intents: RestoreIntentPort;
   private isSuspended = false;
 
   constructor(
-    port: SessionPort,
-    git: GitRunner,
-    gitFactory?: undefined,
-    stateChanged?: (state: NavigationState) => Promise<void>,
-    applyGit?: ApplyCheckpoint,
-    intents?: RestoreIntentPort,
-  );
-  constructor(
-    port: SessionPort,
-    git: undefined,
-    gitFactory: GitRunnerFactory,
-    stateChanged?: (state: NavigationState) => Promise<void>,
-    applyGit?: ApplyCheckpoint,
-    intents?: RestoreIntentPort,
-  );
-  constructor(
     private readonly port: SessionPort,
-    git: GitRunner | undefined,
-    gitFactory?: GitRunnerFactory,
+    private readonly gitForRepository: GitRunnerFactory,
     stateChanged?: (state: NavigationState) => Promise<void>,
     applyGit?: ApplyCheckpoint,
     intents?: RestoreIntentPort,
   ) {
-    // The overloads guarantee one of `git` / `gitFactory`.
-    this.gitForRepository = gitFactory ?? ((_repository: GitRepository) => git!);
     this.stateChanged = stateChanged ?? (async () => undefined);
     this.applyGit =
       applyGit ??
@@ -108,12 +89,12 @@ export class SessionNavigation {
    *  work still queued would persist the emptied state, deleting the file. */
   private async persistState(): Promise<boolean> {
     if (this.isSuspended) return false;
-    return this.stateChanged({
-      checkpoints: [...this.checkpoints],
-      currentIndex: this.currentIndex,
-    }).then(
+    return this.stateChanged(this.snapshot()).then(
       () => true,
-      () => false,
+      (error: unknown) => {
+        logFailure("history-save-failed", error);
+        return false;
+      },
     );
   }
 
@@ -128,6 +109,22 @@ export class SessionNavigation {
       () => undefined,
     );
     return result;
+  }
+
+  private serializeRestore(operation: () => Promise<NavigationResult>): Promise<NavigationResult> {
+    const result = this.serializeNavigation(operation);
+    this.restoreTail = this.navigationTail;
+    return result;
+  }
+
+  /** Settles once no undo or redo is left, one asked for meanwhile included.
+   *  Never rejects. */
+  async restored(): Promise<void> {
+    let tail: Promise<void>;
+    do {
+      tail = this.restoreTail;
+      await tail;
+    } while (tail !== this.restoreTail);
   }
 
   private async navigateTo(targetId: string): Promise<TreeNavigationResult> {
@@ -196,10 +193,7 @@ export class SessionNavigation {
   private async performRecordTurnEnd(checkpoint: TurnCheckpoint): Promise<void> {
     // No save will ever reference it: release its refs instead of orphaning them.
     if (this.isSuspended) return this.releaseFileCheckpoints([checkpoint]);
-    const discarded = this.checkpoints.splice(
-      this.currentIndex + 1,
-      this.checkpoints.length - this.currentIndex - 1,
-    );
+    const discarded = this.checkpoints.splice(this.currentIndex + 1);
     this.checkpoints.push(checkpoint);
     this.currentIndex = this.checkpoints.length - 1;
     await this.persistState();
@@ -218,10 +212,9 @@ export class SessionNavigation {
     const checkpoints = this.checkpoints;
     this.checkpoints = [];
     this.currentIndex = -1;
-    await releaseCheckpoints(
-      this.gitForRepository,
+    await this.releaseFileCheckpoints(
       checkpoints.filter(
-        (checkpoint): checkpoint is GitCheckpoint =>
+        (checkpoint) =>
           checkpoint.kind === "git" && !checkpoint.beforeRef.startsWith(HISTORY_REF_ROOT),
       ),
     );
@@ -301,15 +294,24 @@ export class SessionNavigation {
   }
 
   /** Restoring the `target` snapshot: the snapshots a user restores from by
-   *  hand when the files were left between them. */
-  private manualRestore(checkpoint: GitCheckpoint, target: "before" | "after"): ManualRestore {
-    const { storeDir } = checkpoint.repository;
-    return target === "before"
-      ? { storeDir, sourceHash: checkpoint.afterHash, targetHash: checkpoint.beforeHash }
-      : { storeDir, sourceHash: checkpoint.beforeHash, targetHash: checkpoint.afterHash };
+   *  hand when `failed` left the files between them. */
+  private manualRestore(
+    checkpoint: GitCheckpoint,
+    target: "before" | "after",
+    failed?: CheckpointApplyResult,
+  ): ManualRestore {
+    const { beforeHash, afterHash } = checkpoint;
+    const [sourceHash, targetHash] =
+      target === "before" ? [afterHash, beforeHash] : [beforeHash, afterHash];
+    return {
+      storeDir: checkpoint.repository.storeDir,
+      sourceHash,
+      targetHash,
+      savedEdits: failed?.status === "failed" ? failed.savedEdits : undefined,
+    };
   }
 
-  private async saveIntent(direction: "undo" | "redo", checkpoint: GitCheckpoint): Promise<void> {
+  private async saveIntent(direction: ActionId, checkpoint: GitCheckpoint): Promise<void> {
     const { beforeRef, beforeHash, afterRef, afterHash } = checkpoint;
     await this.intents
       .save({ direction, beforeRef, beforeHash, afterRef, afterHash })
@@ -320,11 +322,9 @@ export class SessionNavigation {
     await this.intents.clear().catch(() => undefined);
   }
 
-  private restoredResult(applied: {
-    restoredFiles: string[];
-    nestedRepositories: string[];
-    unreadableFiles: string[];
-  }): NavigationResult {
+  private restoredResult(
+    applied: Extract<CheckpointApplyResult, { status: "applied" }>,
+  ): NavigationResult {
     const { restoredFiles, nestedRepositories, unreadableFiles } = applied;
     return nestedRepositories.length > 0 || unreadableFiles.length > 0
       ? { status: "moved", files: "partial", restoredFiles, nestedRepositories, unreadableFiles }
@@ -350,73 +350,51 @@ export class SessionNavigation {
   }
 
   undo(): Promise<NavigationResult> {
-    return this.serializeNavigation(() => this.performUndo());
+    return this.serializeRestore(() => this.performMove("undo"));
   }
 
-  private async performUndo(): Promise<NavigationResult> {
-    if (this.currentIndex < 0) return { status: "empty" };
-    const checkpoint = await this.holeIfRemoved(this.currentIndex);
+  redo(): Promise<NavigationResult> {
+    return this.serializeRestore(() => this.performMove("redo"));
+  }
+
+  private async performMove(direction: ActionId): Promise<NavigationResult> {
+    const undoing = direction === "undo";
+    const index = undoing ? this.currentIndex : this.currentIndex + 1;
+    if (index < 0 || index >= this.checkpoints.length) return { status: "empty" };
+    const step = undoing ? -1 : 1;
+    const checkpoint = await this.holeIfRemoved(index);
     // Resolved before any file is written: a host read that throws leaves nothing half done.
-    const target = this.undoTarget(checkpoint);
+    const leafId = undoing ? this.undoTarget(checkpoint) : checkpoint.leafId;
     if (checkpoint.kind === "session") {
-      if (!(await this.navigateSession(target))) return { status: "cancelled" };
-      this.currentIndex--;
+      if (!(await this.navigateSession(leafId))) return { status: "cancelled" };
+      this.currentIndex += step;
       await this.persistState();
       return this.sessionOnlyResult(checkpoint);
     }
 
-    await this.saveIntent("undo", checkpoint);
-    const applied = await this.applyFileCheckpoint(checkpoint, "before");
+    const target = undoing ? "before" : "after";
+    await this.saveIntent(direction, checkpoint);
+    const applied = await this.applyFileCheckpoint(checkpoint, target);
     if (applied.status !== "applied") {
       await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "before"));
+      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, target, applied));
     }
-    if (!(await this.navigateSession(target))) {
-      const compensated = await this.applyFileCheckpoint(checkpoint, "after");
+    if (!(await this.navigateSession(leafId))) {
+      const compensated = await this.applyFileCheckpoint(checkpoint, undoing ? "after" : "before");
       // Cleared even when this fails: the next load could find the files at
       // the target and move the cursor, completing the navigation just
       // cancelled, or misjudge files the user has since fixed by hand. The
       // result names the snapshots to restore from instead.
       await this.clearIntent();
       if (compensated.status !== "applied")
-        return { status: "rollback_failed", ...this.manualRestore(checkpoint, "before") };
+        return {
+          status: "rollback_failed",
+          ...this.manualRestore(checkpoint, target, compensated),
+        };
       return { status: "cancelled" };
     }
-    this.currentIndex--;
+    this.currentIndex += step;
     // Unsaved, the cursor dies with the process: the intent lets the next load move it.
-    if (await this.persistState()) await this.clearIntent();
-    return this.restoredResult(applied);
-  }
-
-  redo(): Promise<NavigationResult> {
-    return this.serializeNavigation(() => this.performRedo());
-  }
-
-  private async performRedo(): Promise<NavigationResult> {
-    if (this.currentIndex >= this.checkpoints.length - 1) return { status: "empty" };
-    const checkpoint = await this.holeIfRemoved(this.currentIndex + 1);
-    if (checkpoint.kind === "session") {
-      if (!(await this.navigateSession(checkpoint.leafId))) return { status: "cancelled" };
-      this.currentIndex++;
-      await this.persistState();
-      return this.sessionOnlyResult(checkpoint);
-    }
-
-    await this.saveIntent("redo", checkpoint);
-    const applied = await this.applyFileCheckpoint(checkpoint, "after");
-    if (applied.status !== "applied") {
-      await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "after"));
-    }
-    if (!(await this.navigateSession(checkpoint.leafId))) {
-      const compensated = await this.applyFileCheckpoint(checkpoint, "before");
-      // Cleared even when this fails: see performUndo.
-      await this.clearIntent();
-      if (compensated.status !== "applied")
-        return { status: "rollback_failed", ...this.manualRestore(checkpoint, "after") };
-      return { status: "cancelled" };
-    }
-    this.currentIndex++;
     if (await this.persistState()) await this.clearIntent();
     return this.restoredResult(applied);
   }

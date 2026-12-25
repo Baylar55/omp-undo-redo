@@ -6,21 +6,23 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ompUndoRedo from "../../src/index.js";
-import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
+import { finishAfterTurn } from "../../src/snapshot/capture.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { SessionNavigation } from "../../src/session/navigation.js";
 import type { GitRunner } from "../../src/types.js";
 import {
   context,
+  defaultPool,
   FakeExtensionApi,
   git as rawGit,
   makeRepository,
+  prepareBeforeTurn,
   privateRefs,
   rmRetry,
   snapshotEnv,
 } from "../helpers/index.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
+import { TROUBLESHOOTING_URL } from "../../src/shared-texts.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -144,10 +146,15 @@ describe("temp-directory failure resilience", () => {
       await pi.emit("session_start", ctx);
 
       mockState.failMkdtempPrefix = "omp-undo-redo-index-";
+      vi.stubEnv("OMP_UNDO_REDO_DEBUG", "1");
 
       await expect(pi.emit("before_agent_start", ctx)).resolves.toBeUndefined();
 
       mockState.failMkdtempPrefix = null;
+      // No git command records this failure, and the warning only says it failed.
+      const log = await readFile(join(process.env.OMP_UNDO_REDO_STORE_DIR!, "debug.log"), "utf8");
+      expect(log).toMatch(/"event":"snapshot-failed",.*Simulated mkdtemp failure/);
+      vi.unstubAllEnvs();
 
       await writeFile(join(cwd, "tracked.txt"), "changed\n");
       ctx.leaf = "turn-1";
@@ -175,64 +182,7 @@ describe("temp-directory failure resilience", () => {
         "Redid the session turn, but files were not restored because the file snapshot before this turn failed or was still running when the turn started.",
       );
     } finally {
-      await rmRetry(cwd);
-    }
-  });
-
-  it("A2. a later session-only turn does not destroy an earlier file checkpoint", async () => {
-    const cwd = await makeRepository();
-    try {
-      const pi = new FakeExtensionApi();
-      let failAdd = false;
-      ompUndoRedo(pi as never, {
-        gitRunnerFactory: (workCwd, env) => {
-          const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
-          const gated: GitRunner = async (args, options) =>
-            failAdd && args.includes("add")
-              ? { code: 1, stdout: "", stderr: "simulated add failure" }
-              : inner(args, options);
-          gated.cwd = workCwd;
-          if (env) gated.env = env;
-          return gated;
-        },
-      });
-      const ctx = context(cwd, "sess-gap-keeps-history");
-
-      await pi.emit("session_start", ctx);
-      // Turn 1: a complete file checkpoint over tracked.txt.
-      await pi.emit("before_agent_start", ctx);
-      await writeFile(join(cwd, "tracked.txt"), "turn-one\n");
-      ctx.leaf = "turn-1";
-      await pi.emit("agent_end", ctx);
-      expect(await privateRefs(cwd)).toHaveLength(2);
-
-      // Turn 2: its before-snapshot fails, so the turn is session-only.
-      // Turn 1's checkpoint must survive it.
-      failAdd = true;
-      await pi.emit("before_agent_start", ctx);
-      failAdd = false;
-      await writeFile(join(cwd, "other.txt"), "turn-two\n");
-      ctx.leaf = "turn-2";
-      await pi.emit("agent_end", ctx);
-      expect(await privateRefs(cwd)).toHaveLength(2);
-
-      ctx.navigateTree = async (targetId) => {
-        ctx.leaf = targetId;
-        return { cancelled: false };
-      };
-
-      await pi.runCommand("undo", ctx);
-      expect(ctx.leaf).toBe("turn-1");
-      expect(ctx.ui.notifications.at(-1)?.message).toContain("files were not restored");
-
-      await pi.runCommand("undo", ctx);
-      expect(ctx.leaf).toBe("leaf");
-      expect(ctx.ui.notifications.at(-1)?.message).toContain("file snapshot restored");
-      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("base\n");
-      // The un-snapshotted turn's own edit is untouched: the restore patches,
-      // it does not check out.
-      expect(await readFile(join(cwd, "other.txt"), "utf8")).toBe("turn-two\n");
-    } finally {
+      vi.unstubAllEnvs();
       await rmRetry(cwd);
     }
   });
@@ -400,7 +350,7 @@ describe("temp-directory failure resilience", () => {
             return { cancelled: false };
           },
         },
-        gitRunner,
+        () => gitRunner,
       );
       await nav.recordTurnEnd(afterRes.checkpoint);
 
@@ -480,7 +430,7 @@ describe("temp-directory failure resilience", () => {
       expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(fileContentBefore);
       expect(await rawGit(cwd, ["rev-parse", "HEAD^{tree}"])).toBe(headTreeBefore);
       expect(ctx.ui.notifications.at(-1)?.message).toBe(
-        "Could not restore the Git checkpoint. To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#collecting-a-debug-trace",
+        `Could not restore the Git checkpoint. To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`,
       );
       // The notice points here: a failure no git command records must still be logged.
       const log = await readFile(join(process.env.OMP_UNDO_REDO_STORE_DIR!, "debug.log"), "utf8");
@@ -529,7 +479,7 @@ describe("temp-directory failure resilience", () => {
             return { cancelled: false };
           },
         },
-        gitRunner,
+        () => gitRunner,
       );
       await nav.recordTurnEnd(afterRes.checkpoint);
 

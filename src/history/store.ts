@@ -1,10 +1,12 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
-import { writeJsonAtomic } from "../infra/fs.js";
+import { withRetry } from "../infra/async.js";
+import { logFailure } from "../infra/debug-log.js";
+import { HELD_OPEN_RETRY, heldOpen, pathExists, writeJsonAtomic } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "../store/git-store.js";
 import { touchSessionHeartbeat } from "./liveness.js";
-import { readTombstone } from "./tombstones.js";
+import { hasTombstone } from "./tombstones.js";
 import type {
   GitRepository,
   GitRunner,
@@ -32,16 +34,22 @@ import {
 import type { StoredHistory, StoredCheckpoint } from "./codec.js";
 import { entryExists, effectiveLeaf } from "./reconstruct.js";
 
+/** Null when git fails. Tried again when git itself reports the failure, which
+ *  a `packed-refs` another program holds open causes; not after a timeout. */
 async function existingRefs(
   git: GitRunner,
   repository: GitRepository,
   prefix: string,
 ): Promise<Map<string, string> | null> {
   try {
-    const result = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
-      env: { GIT_DIR: repository.storeDir },
-    });
-    if (result.code !== 0 || result.error) return null;
+    const result = await withRetry(async () => {
+      const listed = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
+        env: { GIT_DIR: repository.storeDir },
+      });
+      if (listed.code !== 0 && !listed.error) throw new Error(listed.stderr);
+      return listed;
+    }, HELD_OPEN_RETRY);
+    if (result.error) return null;
     const refs = parseRefLines(result.stdout);
     return refs && new Map(refs.map(({ ref, expectedHash }) => [ref, expectedHash]));
   } catch {
@@ -49,11 +57,21 @@ async function existingRefs(
   }
 }
 
+/** The size check and the read of a history file, each tried again while
+ *  another program (an antivirus scan) holds the file open. */
+const statHistory = (path: string): Promise<Stats> =>
+  withRetry(() => stat(path), HELD_OPEN_RETRY, heldOpen);
+const readHistory = (path: string): Promise<string> =>
+  withRetry(() => readFile(path, "utf8"), HELD_OPEN_RETRY, heldOpen);
+
 export class SessionHistoryStore {
   /** Set when a load failed for a reason that may be transient (a git or I/O
-   *  error, not corruption): the file on disk may still be good, so `save`
-   *  refuses to overwrite it with the rebuilt history until a load succeeds. */
+   *  error, not corruption) and outlasted the retries: the file on disk may
+   *  still be good, so `save` refuses to overwrite it with the rebuilt history
+   *  until a load succeeds. */
   private frozen = false;
+  /** As the last load found them; every save writes them back. */
+  private otherWorktrees: StoredHistory["otherWorktrees"];
 
   constructor(
     private readonly sessionId: string,
@@ -65,18 +83,18 @@ export class SessionHistoryStore {
    *  stored history is adopted when this session has none. */
   async load(reader: SessionReader, predecessorId?: string): Promise<HistoryLoadResult> {
     this.frozen = false;
+    this.otherWorktrees = undefined;
     const sessionHash = checkpointNamespace(this.sessionId);
     const dir = historyDirectory(this.repository);
     const tombstoneFile = tombstonePath(this.repository, this.sessionId);
-    const tombstone = await readTombstone(tombstoneFile, sessionHash);
-    if (tombstone) {
+    if (await hasTombstone(tombstoneFile, sessionHash)) {
       return { status: "expired" };
     }
 
     const path = historyPath(this.repository, this.sessionId);
     let metadata: Stats;
     try {
-      metadata = await stat(path);
+      metadata = await statHistory(path);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         if (predecessorId !== undefined && (await this.adoptStoredHistory(reader, predecessorId))) {
@@ -84,6 +102,7 @@ export class SessionHistoryStore {
         }
         return { status: "unavailable", reason: "missing" };
       }
+      logFailure("history-load-failed", error);
       this.frozen = true;
       return { status: "unavailable", reason: "unusable" };
     }
@@ -92,9 +111,15 @@ export class SessionHistoryStore {
       if (!metadata.isFile() || metadata.size > MAX_HISTORY_BYTES) {
         return { status: "unavailable", reason: "unusable" };
       }
-      const value = JSON.parse(await readFile(path, "utf8")) as unknown;
+      const value = JSON.parse(await readHistory(path)) as unknown;
       const parsed = parseHistory(value, this.sessionId, this.repository);
-      if (!parsed) return { status: "unavailable", reason: "unusable" };
+      if (!parsed) {
+        // A newer version wrote this file: leave it for that version, never overwrite it.
+        const schema = (value as { schemaVersion?: unknown } | null)?.schemaVersion;
+        if (typeof schema === "number" && schema > HISTORY_SCHEMA_CURRENT) this.frozen = true;
+        return { status: "unavailable", reason: "unusable" };
+      }
+      this.otherWorktrees = parsed.otherWorktrees;
       const refPrefix = historyRefPrefix(parsed.sessionHash);
       const refs = await existingRefs(this.git, this.repository, refPrefix);
       if (refs === null) {
@@ -127,7 +152,8 @@ export class SessionHistoryStore {
         return { status: "unavailable", reason: "unusable" };
 
       if (checkpoints.length === 0 && effectiveLeaf(reader) !== null) {
-        return { status: "unavailable", reason: "unusable" };
+        const reason = parsed.otherWorktrees ? "other_worktree" : "unusable";
+        return { status: "unavailable", reason };
       }
 
       // Refresh lastAccessedAt without persisting the runtime-mapped
@@ -138,6 +164,7 @@ export class SessionHistoryStore {
       await this.refreshStoredTimestamp(parsed).catch(() => undefined);
       return { status: "loaded", state };
     } catch (error) {
+      logFailure("history-load-failed", error);
       // A file deleted mid-load is missing, malformed JSON is corrupt; any
       // other failure (EMFILE, EBUSY, ...) may pass, so keep the file intact.
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -155,9 +182,9 @@ export class SessionHistoryStore {
   private async adoptStoredHistory(reader: SessionReader, fromSessionId: string): Promise<boolean> {
     try {
       const path = historyPath(this.repository, fromSessionId);
-      const metadata = await stat(path);
+      const metadata = await statHistory(path);
       if (!metadata.isFile() || metadata.size > MAX_HISTORY_BYTES) return false;
-      const value = JSON.parse(await readFile(path, "utf8")) as unknown;
+      const value = JSON.parse(await readHistory(path)) as unknown;
       const parsed = parseHistory(value, fromSessionId, this.repository);
       if (!parsed) return false;
       const leaf = effectiveLeaf(reader);
@@ -211,16 +238,11 @@ export class SessionHistoryStore {
   }
 
   /** Rewrites the stored document with the checkpoints as parsed (not
-   *  runtime-mapped; only legacy rows of another repository are already
-   *  unavailable) and a fresh lastAccessedAt, preserving schema migration.
+   *  runtime-mapped) and a fresh lastAccessedAt.
    *  Skips the write when a tombstone appeared mid-load so a completed
    *  expiration is never resurrected. */
   private async refreshStoredTimestamp(parsed: StoredHistory): Promise<void> {
-    const tombstoneFile = tombstonePath(this.repository, this.sessionId);
-    const claimed = await stat(tombstoneFile)
-      .then(() => true)
-      .catch(() => false);
-    if (claimed) return;
+    if (await pathExists(tombstonePath(this.repository, this.sessionId))) return;
     await this.write(parsed.checkpoints, parsed.currentIndex);
   }
 
@@ -232,6 +254,7 @@ export class SessionHistoryStore {
       checkpoints,
       currentIndex,
       lastAccessedAt: new Date().toISOString(),
+      otherWorktrees: this.otherWorktrees,
     });
     await writeJsonAtomic(
       historyDirectory(this.repository),
@@ -244,7 +267,7 @@ export class SessionHistoryStore {
     if (this.frozen) throw new Error("history load failed; refusing to overwrite stored history");
     const directory = historyDirectory(this.repository);
     const path = historyPath(this.repository, this.sessionId);
-    if (state.checkpoints.length === 0) {
+    if (state.checkpoints.length === 0 && !this.otherWorktrees) {
       await rm(path, { force: true }).catch(() => undefined);
       return;
     }

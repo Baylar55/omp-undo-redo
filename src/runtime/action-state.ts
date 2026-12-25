@@ -37,7 +37,7 @@ type Projection = {
   activeSessionLeaf: string | null;
 };
 
-export type RuntimeActionStateStoreOptions = {
+type RuntimeActionStateStoreOptions = {
   rootDirectory?: string;
   pid?: number;
   runtimeId?: string;
@@ -236,7 +236,7 @@ export class RuntimeActionStateStore {
       clearInterval(heartbeat);
       if (shared.heartbeat === heartbeat) shared.heartbeat = undefined;
     }, RUNTIME_HEARTBEAT_MS);
-    heartbeat.unref?.();
+    heartbeat.unref();
     shared.heartbeat = heartbeat;
   }
 
@@ -283,7 +283,7 @@ export class RuntimeActionStateStore {
     const timer = setTimeout(() => {
       void this.reapStaleRuntimes().catch(() => undefined);
     }, 2_000);
-    timer.unref?.();
+    timer.unref();
   }
 
   private async reapStaleRuntimes(): Promise<void> {
@@ -336,23 +336,24 @@ export class RuntimeActionStateStore {
     await this.writeJsonAtomic(this.sessionHashPath(sessionHash), state);
   }
 
+  /** `actionResult`: "keep" publishes the session's last one again. */
   private async publishProjection(
     sessionId: string,
     state: NavigationState,
     activeSessionLeaf: string | null,
-    preserveActionResult: boolean,
+    actionResult: ActionInvocationResult | "keep" | undefined,
   ): Promise<void> {
     if (!this.active) return;
     await this.initialize();
     if (!this.active || this.shared?.foreign) return;
     const sessionHash = checkpointNamespace(sessionId);
-    const prior = this.latest.get(sessionHash);
     this.latest.set(sessionHash, {
       projection: {
         state: { checkpoints: [...state.checkpoints], currentIndex: state.currentIndex },
         activeSessionLeaf,
       },
-      ...(preserveActionResult && prior?.actionResult ? { actionResult: prior.actionResult } : {}),
+      actionResult:
+        actionResult === "keep" ? this.latest.get(sessionHash)?.actionResult : actionResult,
     });
     await this.enqueue(sessionHash, () => this.writeSession(sessionHash));
   }
@@ -362,7 +363,7 @@ export class RuntimeActionStateStore {
     state: NavigationState,
     activeSessionLeaf: string | null,
   ): Promise<void> {
-    await this.publishProjection(sessionId, state, activeSessionLeaf, false);
+    await this.publishProjection(sessionId, state, activeSessionLeaf, undefined);
   }
 
   async publishNavigation(
@@ -370,7 +371,7 @@ export class RuntimeActionStateStore {
     state: NavigationState,
     activeSessionLeaf: string | null,
   ): Promise<void> {
-    await this.publishProjection(sessionId, state, activeSessionLeaf, true);
+    await this.publishProjection(sessionId, state, activeSessionLeaf, "keep");
   }
 
   async publishActionResult(
@@ -379,18 +380,7 @@ export class RuntimeActionStateStore {
     activeSessionLeaf: string | null,
     result: ActionInvocationResult,
   ): Promise<void> {
-    if (!this.active) return;
-    await this.initialize();
-    if (!this.active || this.shared?.foreign) return;
-    const sessionHash = checkpointNamespace(sessionId);
-    this.latest.set(sessionHash, {
-      projection: {
-        state: { checkpoints: [...state.checkpoints], currentIndex: state.currentIndex },
-        activeSessionLeaf,
-      },
-      actionResult: result,
-    });
-    await this.enqueue(sessionHash, () => this.writeSession(sessionHash));
+    await this.publishProjection(sessionId, state, activeSessionLeaf, result);
   }
 
   /** Forgets a session this process left (`/new`, `/resume`, fork, handoff):

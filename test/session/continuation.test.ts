@@ -316,6 +316,94 @@ describe("a session the host moved to a new id", () => {
     }
   });
 
+  /** A run in session "cut-off" that a switch to "next", at leaf p2, interrupts. */
+  async function switchMidRun(cwd: string, prompted: boolean, reason: "new" | "resume" | "fork") {
+    const p1 = entry("p1", null, "user");
+    const [p2, r2] = [entry("p2", null, "user"), entry("r2", "p2", "assistant")];
+    const pi = new FakeExtensionApi();
+    ompUndoRedo(pi as never, { captureDeadlineMs: 1_000 });
+    const ctx = context(cwd, "cut-off");
+    const session = movable(ctx, "cut-off");
+    ctx.leaf = p1.id;
+    ctx.branch = ctx.entries = [p1];
+    await pi.emit("session_start", ctx);
+    if (prompted) await pi.emit("before_agent_start", ctx);
+    await pi.emit("agent_start", ctx);
+    // `/new` and `/resume` detach the agent, abort the run and close it with
+    // no agent_end; a fork leaves it running.
+    await pi.emit("session_before_switch", ctx, { type: "session_before_switch", reason });
+    session.open("next");
+    ctx.leaf = p2.id;
+    ctx.branch = ctx.entries = [p2];
+    await pi.emit("session_switch", ctx, { type: "session_switch", reason });
+    navigable(ctx, [p2, r2]);
+    return { pi, ctx, p2, r2 };
+  }
+
+  it.each(["new", "resume", "fork"] as const)(
+    "waits for the interrupted run's agent_end on /undo only if it comes (%s)",
+    async (reason) => {
+      const cwd = await makeRepository();
+      try {
+        const { pi, ctx } = await switchMidRun(cwd, true, reason);
+        await pi.runCommand("undo", ctx);
+        if (reason === "fork") {
+          expect(ctx.ui.notifications.at(-1)?.message).toContain("still being finalized");
+          await pi.emit("agent_end", ctx);
+          await pi.runCommand("undo", ctx);
+        }
+        expect(ctx.ui.notifications.at(-1)?.message).toContain("Nothing to undo");
+        await pi.emit("session_shutdown", ctx);
+      } finally {
+        await rmRetry(cwd);
+      }
+    },
+  );
+
+  it("takes a fresh snapshot of a prompt sent again after a switch cut off a run", async () => {
+    const cwd = await makeRepository();
+    try {
+      const { pi, ctx, p2, r2 } = await switchMidRun(cwd, true, "new");
+      await pi.emit("before_agent_start", ctx);
+      // Aborted before its run; the user edits a file, then sends it again.
+      await writeFile(join(cwd, "mine.txt"), "user edit\n");
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "t1\n");
+      ctx.leaf = r2.id;
+      ctx.branch = ctx.entries = [p2, r2];
+      await pi.emit("agent_end", ctx);
+      expect(await undoSettled(pi, ctx)).toMatch(/^Undid last turn/);
+      expect([ctx.leaf, await tracked(cwd)]).toEqual([p2.id, "base\n"]);
+      expect(await readFile(join(cwd, "mine.txt"), "utf8")).toBe("user edit\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it.each([
+    ["a prompt", "a prompt"],
+    ["/retry", "a prompt"],
+    ["a prompt", "/retry"],
+  ])("after a switch cut off a run of %s, records the next one, of %s", async (cutOff, next) => {
+    const cwd = await makeRepository();
+    try {
+      const { pi, ctx, p2, r2 } = await switchMidRun(cwd, cutOff === "a prompt", "new");
+      if (next === "a prompt") await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "t1\n");
+      ctx.leaf = r2.id;
+      ctx.branch = ctx.entries = [p2, r2];
+      await pi.emit("agent_end", ctx);
+      expect(await undoSettled(pi, ctx)).toMatch(/^Undid last turn/);
+      expect([ctx.leaf, await tracked(cwd)]).toEqual([p2.id, "base\n"]);
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
   it("still follows a move after a cancelled switch", async () => {
     const cwd = await makeRepository();
     const [p1, r1] = [entry("p1", null, "user"), entry("r1", "p1", "assistant")];

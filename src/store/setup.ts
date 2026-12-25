@@ -3,6 +3,8 @@ import { chmod, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
+import type { RetrySchedule } from "../infra/async.js";
+import { pathExists } from "../infra/fs.js";
 import { canonicalCwd, defaultStoreRoot } from "../infra/paths.js";
 import { localStoreHost } from "./host-identity.js";
 
@@ -38,15 +40,13 @@ export function privateRepositoryPath(storeRoot: string, cwd: string): string {
 }
 
 /** Config keys each store kind writes last, so either one proves setup ran. */
-const SETUP_MARKERS: ReadonlyArray<readonly [section: string, key: string]> = [
-  ["core", "worktree"],
-  ["omp-undo-redo", "commondir"],
-];
+const SETUP_MARKERS = ["core.worktree", "omp-undo-redo.commondir"];
 
 /** `gitDir`'s config file as `section.key` → value, read without a git
  *  process: empty when the file is missing, null when it cannot be read.
  *  Only the plain `[section]` headers and `key = value` lines git writes are
- *  recognised. */
+ *  recognised, and values keep the quotes and escapes git adds to some, so
+ *  read a path through git instead (`storeSource`). */
 export async function readStoreConfig(gitDir: string): Promise<Map<string, string> | null> {
   let text: string;
   try {
@@ -74,7 +74,7 @@ export async function readStoreConfig(gitDir: string): Promise<Map<string, strin
  *  cannot be read. */
 export async function setupFinished(gitDir: string): Promise<boolean | null> {
   const config = await readStoreConfig(gitDir);
-  return config && SETUP_MARKERS.some(([section, key]) => config.has(`${section}.${key}`));
+  return config && SETUP_MARKERS.some((key) => config.has(key));
 }
 
 /** Whether a store holds any ref, loose or packed. Errors other than ENOENT
@@ -121,21 +121,15 @@ async function setupState(gitDir: string): Promise<"new" | "done" | "busy" | "in
   if (finished !== false) return finished ? "done" : "busy";
   if (Date.now() - Math.max(head, config, lock) < SETUP_QUIET_MS) return "busy";
   if (lock !== 0) await rm(join(gitDir, "config.lock"), { force: true }).catch(() => undefined);
-  return (await hasObjects(gitDir)) ? "config" : "init";
+  return (await pathExists(join(gitDir, "objects"))) ? "config" : "init";
 }
 
-function hasObjects(gitDir: string): Promise<boolean> {
-  return stat(join(gitDir, "objects")).then(
-    () => true,
-    () => false,
-  );
-}
-
-/** Retries after a failed setup step. ~1.6s of backoff in total: enough for
- *  launches started together to take turns on config.lock. */
-export const SETUP_RETRIES = 6;
-
-export const SETUP_RETRY_MS = 25;
+/** After a failed setup step. ~1.6s of backoff in total: enough for launches
+ *  started together to take turns on config.lock, which the jitter spreads. */
+export const SETUP_RETRY: RetrySchedule = {
+  retries: 6,
+  delayMs: (n) => 25 * 2 ** n * (0.5 + Math.random()),
+};
 
 /** Runs the setup `setupState` calls for: `init` (git init) then `configure`
  *  (its config keys, marker last). Launches started together on one store
@@ -143,19 +137,20 @@ export const SETUP_RETRY_MS = 25;
  *  so a failed step is retried with backoff. A retry re-reads the state: one
  *  another launch finished is taken as is, unless this launch ran `git init`,
  *  which may have reset `core.bare` behind that launch's config, so the
- *  config is reapplied (every launch writes the same values). "busy" on the
+ *  config is reapplied (every launch writes the same values). That re-read
+ *  picks the next step, so this is not a plain `withRetry`. "busy" on the
  *  first look is used as found, and "done" runs `onDone`. Returns false when
  *  a new store could not be set up; an existing one is used as found. */
 export async function setUpStore(
   gitDir: string,
   init: () => Promise<boolean>,
   configure: () => Promise<boolean>,
-  onDone?: () => Promise<unknown>,
+  onDone: () => Promise<unknown>,
 ): Promise<boolean> {
   const first = await setupState(gitDir);
   if (first === "busy") return true;
   if (first === "done") {
-    await onDone?.();
+    await onDone();
     return true;
   }
   let state: "new" | "init" | "config" = first;
@@ -167,13 +162,14 @@ export async function setUpStore(
       ok = await init();
     }
     if (ok && (await configure())) return true;
-    if (attempt === SETUP_RETRIES) return first !== "new";
-    await sleep(SETUP_RETRY_MS * 2 ** attempt * (0.5 + Math.random()));
+    if (attempt === SETUP_RETRY.retries) return first !== "new";
+    await sleep(SETUP_RETRY.delayMs(attempt));
     const now = await setupState(gitDir);
     if (now === "done" && !initRan) return true;
     // A repeated `git init` resets `core.bare`: only once `objects/` shows
     // some init finished is the config alone redone.
-    state = now === "new" ? "new" : (await hasObjects(gitDir)) ? "config" : "init";
+    const initFinished = await pathExists(join(gitDir, "objects"));
+    state = now === "new" ? "new" : initFinished ? "config" : "init";
   }
 }
 

@@ -1,4 +1,3 @@
-import "../../src/infra/compat.js";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -7,13 +6,21 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createGitRunner } from "../../src/infra/git-runner.js";
-import type { GitRepository } from "../../src/types.js";
+import type { GitRepository, GitRunner } from "../../src/types.js";
 import { storeRootDirectory } from "../../src/infra/paths.js";
 import { privateRepositoryPath } from "../../src/store/setup.js";
-import { ensureGitSnapshotStore, snapshotRunnerEnv } from "../../src/store/git-store.js";
+import { ensureGitSnapshotStore, inStore, snapshotRunnerEnv } from "../../src/store/git-store.js";
 import { resolveRepository } from "../../src/store/discovery.js";
+import type { CheckpointOwnerRegistry } from "../../src/store/owners.js";
+import { prepareBeforeTurn as prepareInRepository } from "../../src/snapshot/capture.js";
+import type { PrepareBeforeTurnResult } from "../../src/snapshot/capture.js";
+import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
 
 const execFileAsync = promisify(execFile);
+
+/** The pool of tests that capture without an extension copy; `test/setup.ts`
+ *  releases its leases after each file. */
+export const defaultPool = new IndexLeasePool();
 
 type Handler = (...args: unknown[]) => unknown;
 
@@ -163,6 +170,22 @@ export async function gitRepository(cwd: string): Promise<GitRepository> {
   );
   if (!storeDir) throw new Error(`no snapshot store for ${cwd}`);
   return { ...resolved.repository, storeDir };
+}
+
+/** The extension's `prepareBeforeTurn`, in the repository `git` runs in and the
+ *  store its env binds it to (`snapshotEnv`). */
+export async function prepareBeforeTurn(
+  git: GitRunner,
+  sessionId: string,
+  pool: IndexLeasePool,
+  ownerRegistry?: CheckpointOwnerRegistry,
+): Promise<PrepareBeforeTurnResult> {
+  const resolved = await resolveRepository(git);
+  if (!("repository" in resolved)) throw new Error(`no repository: ${resolved.reason}`);
+  const { GIT_DIR: storeDir } = inStore(git);
+  if (!storeDir) throw new Error("the runner is bound to no store");
+  const repository = { ...resolved.repository, storeDir };
+  return prepareInRepository(git, repository, sessionId, pool, ownerRegistry);
 }
 
 /** Writes real loose objects into fan-out `17` of `storeDir` until git's

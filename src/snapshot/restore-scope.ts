@@ -2,10 +2,14 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GitRunner } from "../types.js";
-import { invoke, outputLines } from "../infra/git-runner.js";
+import { parseTreeChanges } from "../infra/git-parse.js";
+import type { TreeChange } from "../infra/git-parse.js";
+import { invoke, invokeRecords, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
+import { readTree, writeTree } from "../store/git-store.js";
 import {
   AUTOCRLF_OFF_LINE,
+  MOVED_OUT_FILE_LINE,
   NESTED_REPOSITORY_LINE,
   UNREADABLE_DIRECTORY_LINE,
   UNREADABLE_FILE_LINE,
@@ -38,14 +42,26 @@ async function ignoredUnder(
   const rules = join(directory, `${label}-rules`);
   await mkdir(rules);
   const env = { GIT_INDEX_FILE: join(directory, `${label}-index`), GIT_WORK_TREE: rules };
-  if ((await invoke(git, ["read-tree", commit], { env })).code !== 0) return null;
+  if (!(await readTree(git, commit, env))) return null;
   // `icase`: case-insensitive file systems serve `.GITIGNORE` to git as `.gitignore`.
   const files = await invoke(git, ["ls-files", "-z", "--", ":(glob,icase)**/.gitignore"], { env });
   if (files.code !== 0) return null;
-  if (files.stdout) {
+  // Only the rules above a path apply to it. Writing the rest too would make a
+  // sparse partial clone download them one by one.
+  const folders = new Set([""]);
+  for (const path of paths) {
+    const folded = path.toLowerCase();
+    for (let end = folded.indexOf("/"); end !== -1; end = folded.indexOf("/", end + 1)) {
+      folders.add(folded.slice(0, end + 1));
+    }
+  }
+  const applying = files.stdout
+    .split("\0")
+    .filter((file) => file && folders.has(file.slice(0, -".gitignore".length).toLowerCase()));
+  if (applying.length > 0) {
     const written = await invoke(git, ["checkout-index", "-z", "--stdin"], {
       env,
-      stdin: files.stdout,
+      stdin: applying.map((file) => `${file}\0`).join(""),
     });
     if (written.code !== 0) return null;
   }
@@ -77,27 +93,21 @@ async function ignoredUnder(
  *  creating it collides with the file still on disk (redoing that turn).
  *  Returns the `--index-info` entries pinning those paths to their
  *  `sourceHash` state. No `.gitignore` change is needed for this (`git add -f`
- *  alone does it), so every added or deleted path is checked; a restore with
- *  neither costs one `diff-tree`. */
+ *  alone does it), so every added or deleted path of `changes` (the
+ *  `treeChanges` of the two snapshots) is checked; with neither, this check
+ *  runs no git. */
 export async function shieldIgnoredPaths(
   git: GitRunner,
   sourceHash: string,
   targetHash: string,
+  changes: readonly TreeChange[],
   directory: string,
 ): Promise<string[] | null> {
-  const changes = await invoke(git, ["diff-tree", "-r", "-z", sourceHash, targetHash], {
-    timeoutMs: RESTORE_TIMEOUT_MS,
-  });
-  if (changes.error || changes.code !== 0) return null;
-  // Raw records: ":<srcmode> <dstmode> <srcsha> <dstsha> <status>\0<path>\0".
   // The source mode/sha of an added path are zeros, which `--index-info` reads
   // as "remove", so one entry format pins both directions.
-  const fields = changes.stdout.split("\0");
   const deleted = new Map<string, string>();
   const added = new Map<string, string>();
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const [sourceMode, , sourceSha, , status] = fields[index]!.slice(1).split(" ");
-    const path = fields[index + 1]!;
+  for (const { sourceMode, sourceSha, status, path } of changes) {
     if (status === "D") deleted.set(path, `${sourceMode} ${sourceSha}`);
     else if (status === "A") added.set(path, `${sourceMode} ${sourceSha}`);
   }
@@ -139,21 +149,19 @@ export async function pinnedTree(
 ): Promise<string | null> {
   if (pins.length === 0) return targetHash;
   const env = { GIT_INDEX_FILE: join(directory, "pin-index") };
-  if ((await invoke(git, ["read-tree", targetHash], { env })).code !== 0) return null;
+  if (!(await readTree(git, targetHash, env))) return null;
   const updated = await invoke(git, ["update-index", "-z", "--index-info"], {
     env,
     stdin: pins.join(""),
   });
   if (updated.code !== 0) return null;
-  const tree = await invoke(git, ["write-tree"], { env });
-  const treeHash = tree.stdout.trim();
-  return tree.code === 0 && treeHash ? treeHash : null;
+  return writeTree(git, env, true);
 }
 
 interface SnapshotsOutside extends OutsideSnapshot {
-  /** `--index-info -z` entries pinning every unreadable file to its source
-   *  entry (a removal when the source has none). */
-  unreadablePins: string[];
+  /** `--index-info -z` entries pinning every unreadable or moved-out file to
+   *  its source entry (a removal when the source has none). */
+  filePins: string[];
   /** `--index-info -z` entries pinning every path the two commits disagree
    *  on to its source entry (a removal when the source has none) under the
    *  extension's own directories and under unreadable directories. Only
@@ -168,7 +176,9 @@ interface SnapshotsOutside extends OutsideSnapshot {
 /** Paths neither commit holds the contents of. Nested repositories: gitlinks
  *  (a submodule or committed nested repository is recorded as its HEAD commit
  *  only, and `git apply` without an index skips gitlink hunks) plus the ones a
- *  snapshot left out for having no commit. Unreadable files and directories: a
+ *  snapshot left out for having no commit. `movedOutFiles`: undo must not
+ *  delete one (`MOVED_OUT_FILE_LINE`), so redo finds it still there; they get
+ *  `filePins`, like unreadable files. Unreadable files and directories: a
  *  snapshot's entries for one are stale or missing, so the restore must leave
  *  it on disk alone. `ownedPaths`: the extension's directories inside the
  *  worktree (`ownedPathsInWorktree`). Both get `keptPins`. Null when a commit
@@ -188,6 +198,7 @@ export async function pathsOutsideSnapshots(
   ownedPaths: readonly string[] = [],
 ): Promise<SnapshotsOutside | null> {
   const nested = new Set<string>();
+  const movedOut = new Set<string>();
   const unreadable = new Set<string>();
   const unreadableDirectories = new Set<string>();
   let autocrlfOff = true;
@@ -200,6 +211,8 @@ export async function pathsOutsideSnapshots(
     for (const line of lines) {
       if (line.startsWith(NESTED_REPOSITORY_LINE)) {
         nested.add(line.slice(NESTED_REPOSITORY_LINE.length));
+      } else if (line.startsWith(MOVED_OUT_FILE_LINE)) {
+        movedOut.add(JSON.parse(line.slice(MOVED_OUT_FILE_LINE.length)) as string);
       } else if (line.startsWith(UNREADABLE_FILE_LINE)) {
         unreadable.add(line.slice(UNREADABLE_FILE_LINE.length));
       } else if (line.startsWith(UNREADABLE_DIRECTORY_LINE)) {
@@ -207,9 +220,10 @@ export async function pathsOutsideSnapshots(
       }
     }
   }
+  const pinnedFiles = new Set([...unreadable, ...movedOut]);
   const sourceEntries = new Map<string, string>();
   // The first path to pin that is not UTF-8 (see the doc comment).
-  let undecodable = [...unreadable, ...unreadableDirectories].find((path) =>
+  let undecodable = [...pinnedFiles, ...unreadableDirectories].find((path) =>
     path.includes("\uFFFD"),
   );
   // Entries kept at their source state: [source, target].
@@ -222,28 +236,25 @@ export async function pathsOutsideSnapshots(
   ];
   const keptPrefixes = keptRoots.map((path) => `${path}/`);
   for (const [side, commit] of [sourceHash, targetHash].entries()) {
-    // Entries: "<mode> <type> <object>\t<path>", a format `--index-info` reads.
-    let partial = "";
-    const feed = (chunk: string) => {
-      const entries = (partial + chunk).split("\0");
-      partial = entries.pop()!;
-      for (const entry of entries) {
-        const path = entry.slice(entry.indexOf("\t") + 1);
-        if (entry.startsWith("160000 ")) nested.add(path);
-        if (commit === sourceHash && unreadable.has(path)) sourceEntries.set(path, entry);
-        if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
-          if (path.includes("\uFFFD")) undecodable ??= path;
-          keptEntries[side]!.set(path, entry);
+    const tree = await invokeRecords(
+      git,
+      ["ls-tree", "-r", "-z", "--full-tree", commit],
+      { timeoutMs: RESTORE_TIMEOUT_MS },
+      "\0",
+      (entries) => {
+        // "<mode> <type> <object>\t<path>", a format `--index-info` reads.
+        for (const entry of entries) {
+          const path = entry.slice(entry.indexOf("\t") + 1);
+          if (entry.startsWith("160000 ")) nested.add(path);
+          if (commit === sourceHash && pinnedFiles.has(path)) sourceEntries.set(path, entry);
+          if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
+            if (path.includes("\uFFFD")) undecodable ??= path;
+            keptEntries[side].set(path, entry);
+          }
         }
-      }
-    };
-    const tree = await invoke(git, ["ls-tree", "-r", "-z", "--full-tree", commit], {
-      timeoutMs: RESTORE_TIMEOUT_MS,
-      onStdout: feed,
-    });
+      },
+    );
     if (tree.error || tree.code !== 0) return null;
-    // A runner that ignores `onStdout` buffers instead; scanning twice is harmless.
-    feed(`${tree.stdout}\0`);
   }
   if (undecodable !== undefined) {
     debugLog({ event: "restore-pin-not-utf8", path: undecodable });
@@ -262,9 +273,10 @@ export async function pathsOutsideSnapshots(
   }
   return {
     nestedRepositories: [...nested].sort(),
+    movedOutFiles: [...movedOut],
     unreadableFiles: [...unreadable].sort(),
     unreadableDirectories: [...unreadableDirectories].sort(),
-    unreadablePins: [...unreadable].map(
+    filePins: [...pinnedFiles].map(
       (path) => `${sourceEntries.get(path) ?? `${removal}\t${path}`}\0`,
     ),
     keptPins,
@@ -344,8 +356,7 @@ export async function misplacedHunkPaths(
   if (offsets.size === 0) return [];
 
   const sections = await patchSections(patchPath, new Set(offsets.keys()));
-  const seeded = await invoke(git, ["read-tree", sourceHash], { env: probeEnv });
-  if (seeded.error || seeded.code !== 0) return null;
+  if (!(await readTree(git, sourceHash, probeEnv))) return null;
   const misplaced: string[] = [];
   for (const [index, hunkOffsets] of offsets) {
     const section = sections.get(index);
@@ -453,31 +464,21 @@ function headerPath(field: string): string | null {
     const bytes: number[] = [];
     for (let index = 0; index < quoted.length; index += 1) {
       if (quoted[index] !== 0x5c) {
-        bytes.push(quoted[index]!);
+        bytes.push(quoted[index]);
         continue;
       }
       index += 1;
-      const escape = String.fromCharCode(quoted[index]!);
+      const escape = String.fromCharCode(quoted[index]);
       if (escape >= "0" && escape <= "7") {
         bytes.push(parseInt(quoted.toString("latin1", index, index + 3), 8));
         index += 2;
       } else {
-        bytes.push(C_ESCAPES[escape] ?? quoted[index]!);
+        bytes.push(C_ESCAPES[escape] ?? quoted[index]);
       }
     }
     name = Buffer.from(bytes).toString("utf8");
   }
   return name.startsWith("a/") ? name.slice(2) : null;
-}
-
-/** One `diff-tree -r --no-renames` record. */
-export interface TreeChange {
-  sourceMode: string;
-  targetMode: string;
-  sourceSha: string;
-  targetSha: string;
-  status: string;
-  path: string;
 }
 
 /** Every path that differs between `sourceHash` and `targetHash`, gitlinks
@@ -493,22 +494,30 @@ export async function treeChanges(
     { timeoutMs: RESTORE_TIMEOUT_MS },
   );
   if (changes.error || changes.code !== 0) return null;
-  // Raw records: ":<srcmode> <dstmode> <srcsha> <dstsha> <status>\0<path>\0".
-  const fields = changes.stdout.split("\0");
-  const records: TreeChange[] = [];
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const [sourceMode, targetMode, sourceSha, targetSha, status] =
-      fields[index]!.slice(1).split(" ");
-    records.push({
-      sourceMode: sourceMode!,
-      targetMode: targetMode!,
-      sourceSha: sourceSha!,
-      targetSha: targetSha!,
-      status: status!,
-      path: fields[index + 1]!,
-    });
+  return parseTreeChanges(changes.stdout);
+}
+
+/** `--index-info -z` entries pinning every path of `changes` under one of
+ *  `repositories` to its source entry (a removal when the source has none).
+ *  A turn that adds or removes a folder's `.git` leaves its files in one
+ *  snapshot only, so a file the other one lacks may have been there all along:
+ *  deleting it would destroy it, creating it collides with it. Null when a
+ *  path to pin is not UTF-8 (see `pathsOutsideSnapshots`). */
+export function nestedRepositoryPins(
+  changes: readonly TreeChange[],
+  repositories: readonly string[],
+): string[] | null {
+  const prefixes = repositories.map((path) => `${path}/`);
+  const pins: string[] = [];
+  for (const { sourceMode, sourceSha, path } of changes) {
+    if (!prefixes.some((prefix) => path.startsWith(prefix))) continue;
+    if (path.includes("\uFFFD")) {
+      debugLog({ event: "restore-pin-not-utf8", path });
+      return null;
+    }
+    pins.push(`${sourceMode} ${sourceSha}\t${path}\0`);
   }
-  return records;
+  return pins;
 }
 
 /** A record git apply touches: it leaves gitlinks alone and
@@ -522,11 +531,16 @@ export const isApplied = (change: TreeChange) =>
  *  deletes through it without its "beyond a symbolic link" guard firing, so
  *  undoing a turn that created one deleted the files outside the worktree.
  *  Node's `lstat` reports junctions as symlinks. The path itself is not
- *  checked: a tracked symlink is restored as a link, never followed. Throws
- *  when an ancestor cannot be inspected, so an unknown is never applied. */
+ *  checked: a tracked symlink is restored as a link, never followed. A link in
+ *  `removedLinks` (symlink paths the same patch deletes or replaces) is gone
+ *  before anything is written below it, so such a path is not beyond a link
+ *  (if the unlink silently fails, git writes through it anyway: the check
+ *  after apply rolls back, but cannot recover what landed outside).
+ *  Throws when an ancestor cannot be inspected, so an unknown is never applied. */
 export async function pathsBeyondLinks(
   worktree: string,
   paths: readonly string[],
+  removedLinks: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
   const linked = new Map<string, Promise<boolean>>();
   const isLink = (directory: string) => {
@@ -547,8 +561,9 @@ export async function pathsBeyondLinks(
   const beyond: string[] = [];
   for (const path of paths) {
     for (let end = path.indexOf("/"); end !== -1; end = path.indexOf("/", end + 1)) {
-      if (await isLink(path.slice(0, end))) {
-        beyond.push(path);
+      const ancestor = path.slice(0, end);
+      if (await isLink(ancestor)) {
+        if (!removedLinks.has(ancestor)) beyond.push(path);
         break;
       }
     }

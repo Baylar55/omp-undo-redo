@@ -13,8 +13,7 @@ import type {
 } from "../../src/types.js";
 import { reconstructSessionHistory } from "../../src/history/reconstruct.js";
 import { recoverInterruptedRestore } from "../../src/session/recovery.js";
-import { recoveryPartialNotice } from "../../src/session/notices.js";
-import { manualRestoreMessage } from "../../src/host/messages.js";
+import { TROUBLESHOOTING_URL } from "../../src/shared-texts.js";
 
 function mockGit(): GitRunner {
   return async () => ({ stdout: "", stderr: "", code: 0 });
@@ -97,7 +96,7 @@ function sessionCheckpoint(parentLeafId: string | null, leafId: string): Session
 function makeNavigation(
   session: NavigationPort & { leaf: string; navigateCalls: string[] },
 ): SessionNavigation {
-  return new SessionNavigation(session, mockGit());
+  return new SessionNavigation(session, mockGit);
 }
 
 describe("session navigation", () => {
@@ -160,24 +159,6 @@ describe("session navigation", () => {
     expect(redoResults.map((result) => result.status)).toEqual(["moved", "moved"]);
     expect(session.navigateCalls).toEqual(["u2", "u1", "a1", "a2"]);
     expect(session.leaf).toBe("a2");
-    expect((await navigation.redo()).status).toBe("empty");
-  });
-
-  it("preserves redo for matching internal tree navigation", async () => {
-    const session = port();
-    const navigation = makeNavigation(session);
-    navigation.setNavigateTree(async (targetId) => {
-      const oldLeafId = session.leaf;
-      session.navigateCalls.push(targetId);
-      session.leaf = targetId;
-      await navigation.handleSessionTreeNavigation(oldLeafId, targetId);
-      return { cancelled: false };
-    });
-    await navigation.recordTurnEnd(checkpoint("u1", "a1"));
-    await navigation.recordTurnEnd(checkpoint("u2", "a2"));
-
-    expect((await navigation.undo()).status).toBe("moved");
-    expect((await navigation.redo()).status).toBe("moved");
     expect((await navigation.redo()).status).toBe("empty");
   });
 
@@ -320,7 +301,7 @@ describe("session navigation", () => {
   it("reports Git restore failures and keeps a checkpoint whose refs cannot be listed", async () => {
     const session = port();
     const failingGit: GitRunner = async () => ({ stdout: "", stderr: "fatal", code: 128 });
-    const navigation = new SessionNavigation(session, failingGit);
+    const navigation = new SessionNavigation(session, () => failingGit);
     const unpromoted: GitCheckpoint = {
       ...checkpoint("u1", "a1"),
       beforeRef: "refs/omp-undo-redo/v2/owner/a1/before",
@@ -337,7 +318,7 @@ describe("session navigation", () => {
       releaseApply = resolve;
     });
     let applyCalls = 0;
-    const navigation = new SessionNavigation(session, mockGit(), undefined, undefined, async () => {
+    const navigation = new SessionNavigation(session, mockGit, undefined, async () => {
       applyCalls++;
       await applyGate;
       return { status: "applied", nestedRepositories: [], unreadableFiles: [], restoredFiles: [] };
@@ -367,41 +348,12 @@ describe("session navigation", () => {
     expect((await navigation.redo()).status).toBe("empty");
   });
 
-  it("supports repeated session-only undo and redo", async () => {
-    const session = port();
-    const navigation = makeNavigation(session);
-    await navigation.recordTurnEnd(sessionCheckpoint("u1", "a1"));
-    await navigation.recordTurnEnd(sessionCheckpoint("u2", "a2"));
-
-    expect(await navigation.undo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.undo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.redo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.redo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-  });
-
   it("keeps file checkpoints on both sides of a session-only turn", async () => {
     const session = port();
     const applied: Array<[string, string]> = [];
     const navigation = new SessionNavigation(
       session,
-      mockGit(),
-      undefined,
+      mockGit,
       undefined,
       async (_checkpoint, sourceHash, targetHash) => {
         applied.push([sourceHash, targetHash]);
@@ -464,7 +416,7 @@ describe("session navigation", () => {
       calls++;
       return { stdout: "", stderr: "", code: 0 };
     };
-    const navigation = new SessionNavigation(port(), git);
+    const navigation = new SessionNavigation(port(), () => git);
     await navigation.recordTurnEnd(sessionCheckpoint("u1", "a1"));
     await navigation.suspend();
     expect(calls).toBe(0);
@@ -475,8 +427,7 @@ describe("session navigation", () => {
     const make = (save: () => Promise<void>) =>
       new SessionNavigation(
         port(),
-        mockGit(),
-        undefined,
+        mockGit,
         save,
         async () => ({
           status: "applied",
@@ -512,11 +463,10 @@ describe("session navigation", () => {
     const refUpdates: string[] = [];
     const navigation = new SessionNavigation(
       port(),
-      async (_args, options) => {
+      () => async (_args, options) => {
         if (options?.stdin) refUpdates.push(options.stdin);
         return { stdout: "", stderr: "", code: 0 };
       },
-      undefined,
       async (state) => void saves.push(state.checkpoints.length),
       async () => {
         applyCalls++;
@@ -642,20 +592,18 @@ describe("runNavigation", () => {
   ] as const)(
     "names the store and both snapshots when a %s may leave files between them",
     async (direction, verb, done, restore) => {
-      const steps = `Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${direction}) and ${restore.targetHash} (its result). Steps: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#restoring-files-after-an-interrupted-undo-or-redo`;
-      const debugHint =
-        "To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: https://github.com/Baylar55/omp-undo-redo/blob/main/docs/troubleshooting.md#collecting-a-debug-trace";
+      const steps = `Restore them by hand from the snapshots in ${restore.storeDir}: ${restore.sourceHash} (before the /${direction}) and ${restore.targetHash} (its result). Steps: ${TROUBLESHOOTING_URL}#restoring-files-after-an-interrupted-undo-or-redo`;
+      const debugHint = `To log the cause, restart the agent with OMP_UNDO_REDO_DEBUG=1 and retry: ${TROUBLESHOOTING_URL}#collecting-a-debug-trace`;
       type Stub = (
         sourceHash: string,
-      ) => { status: "applied" } | { status: "failed"; interrupted?: true };
+      ) => { status: "applied" } | { status: "failed"; interrupted?: true; savedEdits?: string };
       const run = async (cancelled: boolean, apply: Stub) => {
         const session = port();
         const intents: string[] = [];
         let stub: Stub = () => ({ status: "applied" });
         const navigation = new SessionNavigation(
           session,
-          mockGit(),
-          undefined,
+          mockGit,
           undefined,
           async (_checkpoint, sourceHash) => {
             const result = stub(sourceHash);
@@ -716,6 +664,28 @@ describe("runNavigation", () => {
         },
       ]);
 
+      // The steps would overwrite the user's own edits: both messages name the copies.
+      const savedEdits = "saved-edits";
+      const edits = ` The steps overwrite your own later edits to these files; copies that still have them are in ${savedEdits}`;
+      const failed = { status: "failed", interrupted: true, savedEdits } as const;
+      const midApplyEdited = await run(false, () => failed);
+      expect(midApplyEdited.outcome).toEqual({
+        status: "git_failed",
+        failure: "interrupted",
+        ...restore,
+        savedEdits,
+      });
+      expect(midApplyEdited.notifications[0].message).toContain(`${steps}${edits} ${debugHint}`);
+      const compensationEdited = await run(true, (sourceHash) =>
+        sourceHash === restore.sourceHash ? { status: "applied" } : failed,
+      );
+      expect(compensationEdited.outcome).toEqual({
+        status: "rollback_failed",
+        ...restore,
+        savedEdits,
+      });
+      expect(compensationEdited.notifications[0].message).toContain(`${steps}${edits}`);
+
       // Nothing left changed: no manual steps, just the debug hint.
       const early = await run(false, () => ({ status: "failed" }));
       expect(early.outcome).toEqual({ status: "git_failed", failure: "failed" });
@@ -724,16 +694,4 @@ describe("runNavigation", () => {
       ]);
     },
   );
-
-  it("gives the same manual steps as the interrupted-restore notice", () => {
-    // Two copies because host/ may not import session/notices.ts.
-    const restore = { storeDir: "/store", sourceHash: "a".repeat(40), targetHash: "b".repeat(40) };
-    const notice = recoveryPartialNotice(
-      "/redo",
-      restore.storeDir,
-      restore.sourceHash,
-      restore.targetHash,
-    );
-    expect(notice.endsWith(manualRestoreMessage("redo", restore))).toBe(true);
-  });
 });

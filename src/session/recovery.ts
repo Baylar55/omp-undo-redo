@@ -6,12 +6,13 @@ import type {
   GitCheckpoint,
   GitRepository,
   GitRunner,
+  ManualRestore,
   NavigationState,
   RestoreIntent,
 } from "../types.js";
 import { recoveryCompletedNotice, recoveryPartialNotice } from "./notices.js";
 
-export type RestoreRecovery =
+type RestoreRecovery =
   /** No restore of `state` was in flight: the intent outlived a persisted cursor. */
   | { outcome: "stale" }
   /** The worktree is still at the source: nothing to do. */
@@ -19,7 +20,7 @@ export type RestoreRecovery =
   /** Every file reached the target; `state` has the cursor moved to match. */
   | { outcome: "completed"; state: NavigationState }
   /** Files are neither at the source nor at the target. */
-  | { outcome: "partial"; storeDir: string; sourceHash: string; targetHash: string }
+  | ({ outcome: "partial" } & ManualRestore)
   /** Git could not tell: keep the intent for the next load. */
   | { outcome: "unknown" };
 
@@ -82,9 +83,8 @@ export async function settleInterruptedRestore(
     return status === "failed" ? null : status === "applied";
   }).catch(() => ({ outcome: "unknown" as const }));
   if (recovery.outcome === "unknown") return state;
-  const command = `/${intent.direction}`;
   if (recovery.outcome === "completed") {
-    ctx.ui?.notify?.(recoveryCompletedNotice(command), "info");
+    ctx.ui?.notify(recoveryCompletedNotice(intent.direction), "info");
     // Unsaved, the intent stays and the next load moves the cursor again.
     const saved = await store.save(recovery.state).then(
       () => true,
@@ -94,10 +94,7 @@ export async function settleInterruptedRestore(
     return recovery.state;
   }
   if (recovery.outcome === "partial") {
-    ctx.ui?.notify?.(
-      recoveryPartialNotice(command, recovery.storeDir, recovery.sourceHash, recovery.targetHash),
-      "warning",
-    );
+    ctx.ui?.notify(recoveryPartialNotice(intent.direction, recovery), "warning");
   }
   await store.clearRestoreIntent().catch(() => undefined);
   return state;

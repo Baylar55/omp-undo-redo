@@ -2,10 +2,12 @@ import { readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../../types.js";
-import { borrowsObjects, storeEnv } from "../git-store.js";
+import { pathExists } from "../../infra/fs.js";
+import { borrowsObjects, isPartialClone, storeEnv } from "../git-store.js";
 import { gcPendingPath } from "../refs.js";
 import { storeHasRefs } from "../setup.js";
 import { pinStoreObjects } from "../pinning.js";
+import { withStoreLock } from "./lock.js";
 
 /** Repacking a large snapshot repo legitimately outruns the runner's
  *  default per-child deadline, so gc gets its own ceiling: long enough that
@@ -17,22 +19,73 @@ const PRIVATE_GC_TIMEOUT_MS = 15 * 60 * 1000;
  *  shutdown). A store is shared by every OMP process in the same workspace
  *  (Private-Git: keyed only by sha256(cwd); Git mode: by the repository), and
  *  another process may be mid-capture, writing objects no ref reaches yet.
- *  `--prune=now` would delete them; the in-process `pendingCaptures` check
- *  cannot see other processes. Expired objects are days old, so an hour
- *  loses nothing. */
+ *  `--prune=now` would delete them, and no in-process check can see other
+ *  processes. Expired objects are days old, so an hour loses nothing. */
 const PRIVATE_SWEEP_PRUNE = "1.hour.ago";
 
-/** A `packed-refs.lock` from a git killed during pack-refs (a gc past its
- *  ceiling, or dying with the terminal): git never removes it, and while it
- *  stands every ref deletion and every gc fails, so refs and objects grow
- *  without limit. A live holder keeps it for seconds; one older than twice
- *  the gc ceiling is debris, deleted like setup's stale `config.lock`. */
-export async function removeStalePackedRefsLock(storeDir: string): Promise<void> {
-  const lock = join(storeDir, "packed-refs.lock");
-  const info = await stat(lock).catch(() => null);
-  if (info && Date.now() - info.mtimeMs > 2 * PRIVATE_GC_TIMEOUT_MS) {
-    await rm(lock, { force: true }).catch(() => undefined);
-  }
+/** `-c` args for the gc of a partial clone's store, whose snapshots name files
+ *  the clone never downloaded (`writeTree`). Git repacks past those only when
+ *  a remote promises them, and 2.36 to 2.38 not while writing a bitmap. */
+const PARTIAL_CLONE_GC = [
+  "-c",
+  "remote.omp-undo-redo.promisor=true",
+  "-c",
+  "repack.writeBitmaps=false",
+];
+
+/** Fixed-name files whose leftovers fail later git commands in a store:
+ *  `packed-refs.lock` every ref deletion, `packed-refs.new` that of packed
+ *  refs, `gc.pid.lock` every gc before it frees anything, `commit-graph.lock`
+ *  every gc at its last step, so its `gc-pending` claim is never dropped. */
+const GIT_LOCKS = [
+  "packed-refs.lock",
+  "packed-refs.new",
+  "gc.pid.lock",
+  join("objects", "info", "commit-graph.lock"),
+];
+
+/** Deletes what a killed git (one past its timeout, or on Windows dying with
+ *  the terminal) left locked: `GIT_LOCKS` and any `<ref>.lock`, which fails
+ *  the deletion of its ref and so its session's expiry. Git never removes
+ *  them, so refs and objects would grow without limit. A live holder keeps
+ *  one for seconds; one older than twice the gc ceiling is debris, deleted
+ *  like setup's stale `config.lock`.
+ *  shortcut: aged by this machine's clock, so on a shared store whose file
+ *  server is over 30 minutes off it, a live lock could go; ask the store's
+ *  clock, as `withStoreLock` does, if such a setup is ever seen. */
+export async function removeStaleGitLocks(storeDir: string): Promise<void> {
+  // A directory git removes mid-listing fails it all; the next sweep retries.
+  const refs = await readdir(join(storeDir, "refs"), { recursive: true }).catch(
+    () => [] as string[],
+  );
+  // No ref can be named `*.lock`: git refuses it.
+  const refLocks = refs.filter((name) => name.endsWith(".lock")).map((name) => join("refs", name));
+  const cutoff = Date.now() - 2 * PRIVATE_GC_TIMEOUT_MS;
+  await Promise.all(
+    [...GIT_LOCKS, ...refLocks].map(async (name) => {
+      const lock = join(storeDir, name);
+      const info = await stat(lock).catch(() => null);
+      if (info && info.mtimeMs < cutoff) await rm(lock, { force: true }).catch(() => undefined);
+    }),
+  );
+}
+
+/** Deletes loose objects a power cut left empty. Even one no ref reaches fails
+ *  every prune and gc, so the store would never shrink again. Git gives an
+ *  object its name only once it is written: an empty one is never in flight.
+ *  shortcut: an object damaged but not empty still blocks the gc; delete what
+ *  `git fsck` names if that is ever seen. */
+async function removeEmptyObjects(storeDir: string): Promise<void> {
+  const objects = join(storeDir, "objects");
+  const names = await readdir(objects, { recursive: true }).catch(() => [] as string[]);
+  await Promise.all(
+    names.map(async (name) => {
+      if (!/^[0-9a-f]{2}[\\/](?:[0-9a-f]{38}|[0-9a-f]{62})$/.test(name)) return;
+      const object = join(objects, name);
+      const info = await stat(object).catch(() => null);
+      if (info?.size === 0) await rm(object, { force: true }).catch(() => undefined);
+    }),
+  );
 }
 
 /** Best-effort `git prune` + `git gc` over a snapshot store. Runs outside
@@ -47,14 +100,14 @@ async function runPrivateGc(
   // Claimed before gc reads the refs: a deletion during this gc marks the
   // store anew, and only a gc that finished drops the claim, so one cut
   // short by a failure, its ceiling or the process exit leaves it for the
-  // next boot's sweep (`storeNeedsGc`). An existing claim (a killed gc, or
-  // another process's gc still running) is never overwritten: that gc may
-  // drop it after missing this mark's deletion, so the mark stays and costs
-  // at most one extra gc.
+  // next boot's sweep (`storeNeedsGc`). An existing claim (a killed gc, or one
+  // still run by an earlier version, which takes no store lock) is never
+  // overwritten: that gc may drop it after missing this mark's deletion, so
+  // the mark stays and costs at most one extra gc.
   const mark = gcPendingPath(repository.storeDir);
   const claim = `${mark}.running`;
   try {
-    if (!(await stat(claim).catch(() => null))) {
+    if (!(await pathExists(claim))) {
       await rename(mark, claim).catch(() => undefined);
     }
     // Run from a neutral cwd so a slow gc never holds a handle on either the
@@ -63,22 +116,27 @@ async function runPrivateGc(
     // eviction sweep). GIT_DIR is set, so the repo operations work anywhere;
     // a Git store also needs the objects it borrows to walk its snapshots.
     const git = gitRunnerFactory(tmpdir(), storeEnv(repository));
+    await removeEmptyObjects(repository.storeDir);
     // Git mode: the prune and gc below would drop the store's copies of
     // objects the user's repository also holds.
     await pinStoreObjects(git, repository, PRIVATE_GC_TIMEOUT_MS);
-    // gc prunes only after its repack. A repack that outruns the ceiling
-    // (or dies with the terminal) is hard-killed on Windows, so its prune
-    // never runs: expired snapshots stay on disk and every attempt leaves a
-    // multi-GB `tmp_pack_*` behind (#101). The same prune run alone needs
+    // gc prunes only after its repack. A repack that outruns the ceiling (or
+    // on Windows dies with the terminal) is killed with its whole tree, so its
+    // prune never runs: expired snapshots stay on disk and every attempt leaves
+    // a multi-GB `tmp_pack_*` behind (#101). The same prune run alone needs
     // no repack, and also deletes `tmp_*` leftovers past the window.
     const pruned = await git(["prune", `--expire=${PRIVATE_SWEEP_PRUNE}`], {
       timeoutMs: PRIVATE_GC_TIMEOUT_MS,
     });
     // gc would rerun the same prune and fail the same way.
     if (pruned.error) return;
-    const gc = await git(["gc", `--prune=${PRIVATE_SWEEP_PRUNE}`], {
-      timeoutMs: PRIVATE_GC_TIMEOUT_MS,
-    });
+    const partial =
+      borrowsObjects(repository) &&
+      (await isPartialClone(gitRunnerFactory(tmpdir(), { GIT_DIR: repository.commonDir })));
+    const gc = await git(
+      [...(partial ? PARTIAL_CLONE_GC : []), "gc", `--prune=${PRIVATE_SWEEP_PRUNE}`],
+      { timeoutMs: PRIVATE_GC_TIMEOUT_MS, env: { GIT_NO_LAZY_FETCH: "1" } },
+    );
     if (gc.code === 0 && !gc.error) await rm(claim, { force: true });
   } catch {
     // Best-effort: a failed gc leaves more work for the next trigger.
@@ -162,15 +220,7 @@ async function storeExceedsAutoGcLimits(storeDir: string): Promise<boolean> {
  *  at all (stores orphaned before the mark existed). */
 export async function storeNeedsGc(storeDir: string): Promise<boolean> {
   const mark = gcPendingPath(storeDir);
-  for (const path of [mark, `${mark}.running`]) {
-    if (
-      await stat(path).then(
-        () => true,
-        () => false,
-      )
-    )
-      return true;
-  }
+  if ((await pathExists(mark)) || (await pathExists(`${mark}.running`))) return true;
   const objects = join(storeDir, "objects");
   const packs = await readdir(join(objects, "pack")).catch(() => [] as string[]);
   if (packs.some((name) => name.endsWith(".mtimes"))) return true;
@@ -193,9 +243,12 @@ const PRIVATE_GC_AFTER_CAPTURES = 20;
  *  otherwise start one full `git gc` per store at once. Not process-wide:
  *  OMP binds a copy per in-process session, but subagent copies never
  *  capture or expire (`servesMainSession`), so only main sessions' copies
- *  (one, or one per ACP session) feed a queue. Never rejects (`runPrivateGc`
- *  and `runCaptureGc` swallow every failure), so one bad store cannot stall
- *  the queue. */
+ *  (one, or one per ACP session) feed a queue. Other copies and processes are
+ *  kept off a store by its lock (`withStoreLock`), so whatever runs through
+ *  here is the only maintenance of that store. A job must swallow its own
+ *  failures, as `runPrivateGc` and `runCaptureGc` do: callers do not await it,
+ *  and an unhandled rejection ends the host. One that rejects anyway does not
+ *  stall the queue. */
 export class GcQueue {
   private tail: Promise<void> = Promise.resolve();
   private readonly capturesSinceGc = new Map<string, number>();
@@ -203,16 +256,24 @@ export class GcQueue {
   constructor(private readonly gitRunnerFactory: CwdGitRunnerFactory) {}
 
   /** Queues `run` (default: the full `runPrivateGc`) over `repository`
-   *  behind every gc already scheduled; resolves once this one has run. */
+   *  behind every gc already scheduled. Resolves true once this one has run,
+   *  false when it was skipped: another process maintains the store, or its
+   *  lock failed. */
   schedule(
     repository: GitRepository,
     run: (
       repository: GitRepository,
       gitRunnerFactory: CwdGitRunnerFactory,
     ) => Promise<void> = runPrivateGc,
-  ): Promise<void> {
-    this.tail = this.tail.then(() => run(repository, this.gitRunnerFactory));
-    return this.tail;
+  ): Promise<boolean> {
+    const ran = this.tail.then(() =>
+      withStoreLock(repository.storeDir, () => run(repository, this.gitRunnerFactory)),
+    );
+    this.tail = ran.then(
+      () => undefined,
+      () => undefined,
+    );
+    return ran;
   }
 
   /** Counts a capture into the store keyed `key`. True when the caller must
@@ -225,7 +286,7 @@ export class GcQueue {
       // The current capture's git work is done (this runs after its
       // snapshot); only defer when another session's capture is still
       // mid-flight, to avoid repacking under it. The counter reset
-      // below prevents gc runs from stacking.
+      // above prevents gc runs from stacking.
       if (!othersInFlight) return true;
       this.capturesSinceGc.set(key, PRIVATE_GC_AFTER_CAPTURES - 1);
       return false;

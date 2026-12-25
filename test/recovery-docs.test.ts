@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -8,31 +8,43 @@ import { describe, expect, it } from "vitest";
 import { createGitRunner } from "../src/infra/git-runner.js";
 import { storeRootDirectory } from "../src/infra/paths.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../src/snapshot/capture.js";
-import { defaultPool } from "../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../src/snapshot/restore.js";
 import { snapshotRunnerEnv } from "../src/store/git-store.js";
 import { ensurePrivateGitRepository } from "../src/store/private-store.js";
 import type { GitRepository, GitRunner } from "../src/types.js";
-import { git, gitRepository, makeRepository, rmRetry } from "./helpers/index.js";
+import { defaultPool, git, gitRepository, makeRepository, rmRetry } from "./helpers/index.js";
 
 const execFileAsync = promisify(execFile);
 
-// The commands under docs/troubleshooting.md's "Restoring files after an
-// interrupted undo or redo" heading, exactly as users copy them. The heading's
-// anchor is linked from recoveryPartialNotice (src/session/notices.ts) and
-// manualRestoreMessage (src/host/messages.ts): rename all three together.
-const section =
-  readFileSync(new URL("../docs/troubleshooting.md", import.meta.url), "utf8")
-    .replace(/\r\n/g, "\n")
-    .split("\n## Restoring files after an interrupted undo or redo\n")[1]
-    ?.split("\n## ")[0] ?? "";
-const bashCommands = /```sh\n([\s\S]*?)\n```/.exec(section)?.[1];
-const powershellCommands = /```powershell\n([\s\S]*?)\n```/.exec(section)?.[1];
+const guide = readFileSync(new URL("../docs/troubleshooting.md", import.meta.url), "utf8").replace(
+  /\r\n/g,
+  "\n",
+);
 
-// Without this, a renamed heading or fence would skip every case below.
-it("finds the documented recovery commands", () => {
-  expect(bashCommands).toContain("git read-tree");
-  expect(powershellCommands).toContain("git read-tree");
+/** The commands under a heading of docs/troubleshooting.md, exactly as users
+ *  copy them. */
+function documented(heading: string): { sh: string; powershell: string } {
+  const section = guide.split(`\n## ${heading}\n`)[1]?.split("\n## ")[0] ?? "";
+  return {
+    sh: /```sh\n([\s\S]*?)\n```/.exec(section)?.[1] ?? "",
+    powershell: /```powershell\n([\s\S]*?)\n```/.exec(section)?.[1] ?? "",
+  };
+}
+
+// This heading's anchor is linked from manualRestoreMessage
+// (src/shared-texts.ts): rename both together.
+const restoreFiles = documented("Restoring files after an interrupted undo or redo");
+const deleteSnapshots = documented("Deleting snapshots old versions left in a repository");
+const deleteBlobStore = documented("Deleting the old blob store");
+
+// Names the cause when a heading or fence is renamed.
+it("finds the documented commands", () => {
+  expect(restoreFiles.sh).toContain("git read-tree");
+  expect(restoreFiles.powershell).toContain("git read-tree");
+  expect(deleteSnapshots.sh).toContain("rm -rf");
+  expect(deleteSnapshots.powershell).toContain("Remove-Item");
+  expect(deleteBlobStore.sh).toContain("rm -rf");
+  expect(deleteBlobStore.powershell).toContain("Remove-Item");
 });
 
 /** Git Bash on Windows (a bare `bash` there may be WSL's), `bash` elsewhere. */
@@ -51,24 +63,37 @@ const powershells = (process.platform === "win32" ? ["powershell", "pwsh"] : ["p
       .status === 0,
 );
 
-const shells: Array<{
+type Shell = {
   name: string;
-  commands: string;
+  language: "sh" | "powershell";
   extension: string;
   run: (file: string) => string[];
-}> = [];
+};
+const shells: Shell[] = [];
 const bash = findBash();
-if (bash && bashCommands) {
-  shells.push({ name: "bash", commands: bashCommands, extension: "sh", run: (f) => [bash, f] });
+if (bash) shells.push({ name: "bash", language: "sh", extension: "sh", run: (f) => [bash, f] });
+for (const ps of powershells) {
+  shells.push({
+    name: ps,
+    language: "powershell",
+    extension: "ps1",
+    run: (f) => [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", f],
+  });
 }
-if (powershellCommands) {
-  for (const ps of powershells) {
-    shells.push({
-      name: ps,
-      commands: powershellCommands,
-      extension: "ps1",
-      run: (f) => [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", f],
-    });
+
+async function runCommands({ extension, run }: Shell, commands: string, cwd: string) {
+  const scratch = await mkdtemp(join(tmpdir(), "omp-undo-redo-recover-script-"));
+  try {
+    const file = join(scratch, `commands.${extension}`);
+    await writeFile(file, `${commands}\n`);
+    const [command, ...args] = run(file);
+    // A user's shell, not this test's: no inherited GIT_* variables.
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+    );
+    await execFileAsync(command, args, { cwd, env, windowsHide: true });
+  } finally {
+    await rmRetry(scratch);
   }
 }
 
@@ -99,7 +124,7 @@ const UNICODE = "sp ace ü.txt";
  *  then an `/undo` of it killed halfway, then the commands with the hashes the
  *  recovery warning prints (before = the turn's after-snapshot, result = its
  *  before-snapshot). */
-describe.each(shells)("documented recovery commands ($name)", ({ commands, extension, run }) => {
+describe.each(shells)("documented recovery commands ($name)", (shell) => {
   it.each([
     ["Git mode", gitWorkspace],
     ["Private-Git mode", privateWorkspace],
@@ -122,13 +147,7 @@ describe.each(shells)("documented recovery commands ($name)", ({ commands, exten
           await put("staged.txt", "staged");
           await git(cwd, ["add", "staged.txt"]);
         }
-        const pending = await prepareBeforeTurn(
-          snap,
-          `recover-${mode}`,
-          defaultPool,
-          undefined,
-          repository,
-        );
+        const pending = await prepareBeforeTurn(snap, repository, `recover-${mode}`, defaultPool);
         if (pending.status !== "git") throw new Error(`no before-snapshot: ${pending.reason}`);
         await put("a.txt", "v2");
         await rm(join(cwd, "c.txt"));
@@ -153,20 +172,11 @@ describe.each(shells)("documented recovery commands ($name)", ({ commands, exten
             ? [await git(cwd, ["ls-files", "-s"]), await git(cwd, ["rev-parse", "HEAD"])]
             : [];
 
-        const filled = commands
+        const filled = restoreFiles[shell.language]
           .replace("<store>", repository.storeDir)
           .replace("<before-hash>", afterHash)
           .replace("<result-hash>", beforeHash);
-        const scratch = await mkdtemp(join(tmpdir(), "omp-undo-redo-recover-script-"));
-        cleanup.push(scratch);
-        const file = join(scratch, `restore.${extension}`);
-        await writeFile(file, `${filled}\n`);
-        const [command, ...args] = run(file);
-        // A user's shell, not this test's: no inherited GIT_* variables.
-        const env = Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
-        );
-        await execFileAsync(command, args, { cwd, env, windowsHide: true });
+        await runCommands(shell, filled, cwd);
 
         expect(await read("a.txt")).toBe("v2");
         expect(await read("c.txt")).toBeNull();
@@ -188,4 +198,62 @@ describe.each(shells)("documented recovery commands ($name)", ({ commands, exten
     },
     60_000,
   );
+});
+
+// These commands delete for real: refuse to run any that could reach the home
+// folder of whoever runs this test.
+const REACHES_HOME = /~|home|profile|\.omp/i;
+
+describe.each(shells)("documented deletion commands ($name)", (shell) => {
+  it("delete only the snapshots an old version left in the repository", async () => {
+    const cwd = await makeRepository("omp-undo-redo-delete-refs-");
+    try {
+      const list = ["for-each-ref", "--format=%(refname) %(objectname)"];
+      await git(cwd, ["update-ref", "refs/keep/omp-undo-redo", "HEAD"]);
+      const kept = await git(cwd, list);
+      await git(cwd, ["update-ref", "refs/omp-undo-redo/history/s/1/before", "HEAD"]);
+      await git(cwd, ["update-ref", "refs/omp-undo-redo/v2/o/1/after", "HEAD"]);
+      const history = join(cwd, ".git", "omp-undo-redo", "history");
+      await mkdir(history, { recursive: true });
+      await writeFile(join(history, "s.json"), "{}");
+
+      expect(deleteSnapshots[shell.language]).not.toMatch(REACHES_HOME);
+      await runCommands(shell, deleteSnapshots[shell.language], cwd);
+
+      expect(await git(cwd, list)).toBe(kept);
+      expect(existsSync(join(cwd, ".git", "omp-undo-redo"))).toBe(false);
+      expect(await git(cwd, ["status", "--porcelain"])).toBe("");
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it("delete the old blob store and keep current data", async () => {
+    const base = realpathSync.native(await mkdtemp(join(tmpdir(), "omp-undo-redo-delete-blobs-")));
+    try {
+      const root = join(base, "store root");
+      // Point the commands at a scratch store instead of the documented default.
+      const [documentedRoot, scratchRoot] =
+        shell.language === "sh"
+          ? ["~/.omp/omp-undo-redo", `'${root.replaceAll("\\", "/")}'`]
+          : ["$HOME\\.omp\\omp-undo-redo", root];
+      const parts = deleteBlobStore[shell.language].split(documentedRoot);
+      expect(parts).toHaveLength(2);
+      expect(parts.join("")).not.toMatch(REACHES_HOME);
+
+      const current = ["debug.log", "repos/a.git/refs/keep", "runtime/1/runtime.json"];
+      const old = "blobs trees refs locks leases journals history git-indexes".split(" ");
+      for (const path of [...current, ...old.map((dir) => `${dir}/x/file`)]) {
+        await mkdir(dirname(join(root, path)), { recursive: true });
+        await writeFile(join(root, path), "");
+      }
+
+      await runCommands(shell, parts.join(scratchRoot), base);
+
+      expect((await readdir(root)).sort()).toEqual(["debug.log", "repos", "runtime"]);
+      for (const path of current) expect(existsSync(join(root, path))).toBe(true);
+    } finally {
+      await rmRetry(base);
+    }
+  });
 });

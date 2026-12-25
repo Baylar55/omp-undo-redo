@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -252,36 +252,6 @@ describe("session-only lifecycle fallback", () => {
     }
   });
 
-  it("retains a session boundary when after-snapshot creation fails", async () => {
-    const cwd = await makeRepository();
-    try {
-      const pi = new FakeExtensionApi();
-      ompUndoRedo(pi as never);
-      const ctx = context(cwd, "after-failure-session");
-      await pi.emit("session_start", ctx);
-      await pi.emit("before_agent_start", ctx);
-      expect(await privateRefs(cwd)).toHaveLength(1);
-      await writeFile(join(cwd, "tracked.txt"), "changed\n");
-      await writeFile(join(cwd, ".git", "HEAD"), "not-a-head\n");
-      ctx.leaf = "turn";
-      await pi.emit("agent_end", ctx);
-      await writeFile(join(cwd, ".git", "HEAD"), "ref: refs/heads/master\n");
-      expect(await privateRefs(cwd)).toEqual([]);
-
-      ctx.navigateTree = async (targetId) => {
-        ctx.leaf = targetId;
-        return { cancelled: false };
-      };
-      await pi.runCommand("undo", ctx);
-      expect(ctx.ui.notifications.at(-1)?.message).toBe(
-        "Undid the session turn, but files were not restored because the Git repository has an invalid HEAD.",
-      );
-      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("changed\n");
-    } finally {
-      await rmRetry(cwd);
-    }
-  });
-
   it("keeps undo and redo traversable across a file-history gap", async () => {
     const cwd = await makeRepository();
     try {
@@ -389,13 +359,20 @@ describe("session-only lifecycle fallback", () => {
       await git(path, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]);
     }
 
-    /** One turn that edits `top.txt` and `<nested>/inner.txt`, then `/undo`. */
-    async function undoTurn(cwd: string, nested: string, sessionId: string): Promise<TestContext> {
+    /** One turn that runs `during` and edits `top.txt` and
+     *  `<nested>/inner.txt`, then `/undo` and `/redo`. */
+    async function undoTurn(
+      cwd: string,
+      nested: string,
+      sessionId: string,
+      during?: () => Promise<unknown>,
+    ): Promise<TestContext> {
       const pi = new FakeExtensionApi();
       ompUndoRedo(pi as never);
       const ctx = context(cwd, sessionId);
       await pi.emit("session_start", ctx);
       await pi.emit("before_agent_start", ctx);
+      await during?.();
       await writeFile(join(cwd, "top.txt"), "turn\n");
       await writeFile(join(cwd, nested, "inner.txt"), "turn\n");
       ctx.leaf = "turn";
@@ -409,6 +386,7 @@ describe("session-only lifecycle fallback", () => {
       expect(await readFile(join(cwd, nested, "inner.txt"), "utf8")).toBe("turn\n");
       await pi.runCommand("redo", ctx);
       expect(await readFile(join(cwd, "top.txt"), "utf8")).toBe("turn\n");
+      expect(await readFile(join(cwd, nested, "inner.txt"), "utf8")).toBe("turn\n");
       return ctx;
     }
 
@@ -456,7 +434,71 @@ describe("session-only lifecycle fallback", () => {
           await rmRetry(cwd);
         }
       });
+
+      it(`keeps the files of a ${commit ? "committed" : "commitless"} nested repository whose .git the turn removed`, async () => {
+        const cwd = await makeRepository("omp-undo-redo-nested-removed-");
+        try {
+          await writeFile(join(cwd, "top.txt"), "base\n");
+          await nestedRepository(join(cwd, "app"), commit);
+
+          const ctx = await undoTurn(cwd, "app", `nested-removed-${commit}`, async () => {
+            await rmRetry(join(cwd, "app", ".git"));
+            // Shares the folder's name as a prefix, but is not inside it.
+            await writeFile(join(cwd, "app-new.txt"), "turn\n");
+          });
+          for (const { message } of ctx.ui.notifications.slice(-2)) {
+            expect(message).toContain(`${NOT_RESTORED}: app.`);
+            expect(message).toContain("Restored files: app-new.txt, top.txt.");
+          }
+        } finally {
+          await rmRetry(cwd);
+        }
+      });
     }
+
+    it("keeps and names a file the turn moved out of a nested repository", async () => {
+      const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-nested-moved-"));
+      try {
+        await writeFile(join(cwd, "top.txt"), "base\n");
+        await nestedRepository(join(cwd, "app"), true);
+        await writeFile(join(cwd, "app", "notes.txt"), "uncommitted\n");
+
+        const ctx = await undoTurn(cwd, "app", "nested-moved", () =>
+          rename(join(cwd, "app", "notes.txt"), join(cwd, "notes.txt")),
+        );
+        for (const { message } of ctx.ui.notifications.slice(-2)) {
+          expect(message).toContain(`${NOT_RESTORED}: app, notes.txt. Restored files: top.txt.`);
+        }
+        expect(await readFile(join(cwd, "notes.txt"), "utf8")).toBe("uncommitted\n");
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
+
+    it("keeps the files of a folder the turn made a nested repository", async () => {
+      const cwd = await makeRepository("omp-undo-redo-nested-added-");
+      try {
+        await writeFile(join(cwd, "top.txt"), "base\n");
+        await git(cwd, ["add", "top.txt"]);
+        await git(cwd, ["commit", "-qm", "top"]);
+        await mkdir(join(cwd, "app"));
+        await writeFile(join(cwd, "app", "inner.txt"), "base\n");
+
+        const ctx = await undoTurn(cwd, "app", "nested-added", async () => {
+          await nestedRepository(join(cwd, "app"), true);
+          // A new HEAD tree makes the turn's last snapshot start from a fresh
+          // index, which records the folder as a gitlink.
+          await writeFile(join(cwd, "top.txt"), "turn\n");
+          await git(cwd, ["commit", "-qam", "turn"]);
+        });
+        for (const { message } of ctx.ui.notifications.slice(-2)) {
+          expect(message).toContain(`${NOT_RESTORED}: app.`);
+          expect(message).toContain("Restored files: top.txt.");
+        }
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
   });
 
   it("binds separate git runners to linked worktrees of the same repository", async () => {
@@ -1058,7 +1100,7 @@ describe("resumed session history", () => {
         const warning = ctx.ui.notifications.at(-1);
         expect(warning?.level).toBe("warning");
         expect(warning?.message).toMatch(
-          /^The \/undo interrupted by the last exit left files partly restored; undo history was left as it was\. Restore them by hand from the snapshots in .+: [0-9a-f]{40} \(before the \/undo\) and [0-9a-f]{40} \(its result\)\. Steps: https:\/\/github\.com\/Baylar55\/omp-undo-redo\/blob\/main\/docs\/troubleshooting\.md#restoring-files-after-an-interrupted-undo-or-redo$/,
+          /^The \/undo interrupted by the last exit left files partly restored; undo history was left as it was\. Restore them by hand from the snapshots in .+: [0-9a-f]{40} \(before the \/undo\) and [0-9a-f]{40} \(its result\)\. Steps: https:\/\/github\.com\/Baylar55\/omp-undo-redo\/blob\/v[\d.]+\/docs\/troubleshooting\.md#restoring-files-after-an-interrupted-undo-or-redo$/,
         );
         await pi.runCommand("undo", ctx);
         expect(ctx.ui.notifications.at(-1)?.message).toBe(
@@ -1480,6 +1522,110 @@ describe("extension lifecycle cleanup", () => {
     } finally {
       await rmRetry(cwd);
     }
+  });
+
+  describe("quitting before a turn is recorded", () => {
+    const entries: TestEntry[] = [
+      { id: "prompt", parentId: null, type: "message", message: { role: "user" } },
+      { id: "response", parentId: "prompt", type: "message", message: { role: "assistant" } },
+      { id: "exit", parentId: "response", type: "custom", customType: "session_exit" },
+    ];
+    const at = (ctx: TestContext, leaf: string) => {
+      const index = entries.findIndex((entry) => entry.id === leaf);
+      ctx.leaf = leaf;
+      ctx.branch = ctx.entries = entries.slice(0, index + 1);
+    };
+
+    /** One turn up to its last edit. Its final snapshot waits for `release`;
+     *  `snapshotting` settles once it does. */
+    async function unrecordedTurn(cwd: string, sessionId: string) {
+      const snapshotting = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let edited = false;
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, {
+        gitRunnerFactory: (runnerCwd, env) => {
+          const inner = createGitRunner(runnerCwd, { env });
+          const slowed: GitRunner = async (args, options) => {
+            if (edited && args.includes("write-tree")) {
+              snapshotting.resolve();
+              await gate.promise;
+            }
+            return inner(args, options);
+          };
+          slowed.cwd = runnerCwd;
+          if (env) slowed.env = env;
+          return slowed;
+        },
+      });
+      const ctx = context(cwd, sessionId);
+      at(ctx, "prompt");
+      await pi.emit("session_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "changed\n");
+      edited = true;
+      at(ctx, "response");
+      return { pi, ctx, snapshotting: snapshotting.promise, release: gate.resolve };
+    }
+
+    it.each(["during its final snapshot", "while a background job holds it open"])(
+      "keeps file undo and redo for a turn the user quits %s",
+      async (when) => {
+        const cwd = await makeRepository();
+        try {
+          const { pi, ctx, snapshotting, release } = await unrecordedTurn(cwd, "quit-early");
+          let ended: Promise<void> | undefined;
+          if (when === "during its final snapshot") {
+            ended = pi.emit("agent_end", ctx);
+            await snapshotting;
+          } else {
+            await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+          }
+          // OMP appends its exit entry before it tells extensions.
+          at(ctx, "exit");
+          const shutdown = pi.emit("session_shutdown", ctx);
+          release();
+          await Promise.all([shutdown, ended]);
+
+          const again = new FakeExtensionApi();
+          ompUndoRedo(again as never);
+          const resumed = context(cwd, "quit-early");
+          at(resumed, "exit");
+          resumed.sessionManager.getEntry = (id) => entries.find((entry) => entry.id === id);
+          resumed.navigateTree = async (targetId) => {
+            at(resumed, targetId);
+            return { cancelled: false };
+          };
+          await again.emit("session_start", resumed);
+          await again.runCommand("undo", resumed);
+          expect(resumed.leaf).toBe("prompt");
+          expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("base\n");
+          await again.runCommand("redo", resumed);
+          expect(resumed.leaf).toBe("response");
+          expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("changed\n");
+          await again.emit("session_shutdown", resumed);
+        } finally {
+          await rmRetry(cwd);
+        }
+      },
+    );
+
+    it("leaves no snapshot of a turn whose final snapshot outlasts the shutdown", async () => {
+      const cwd = await makeRepository();
+      try {
+        const { pi, ctx, snapshotting, release } = await unrecordedTurn(cwd, "quit-slow");
+        const ended = pi.emit("agent_end", ctx);
+        await snapshotting;
+        await pi.emit("session_shutdown", ctx);
+        expect(await privateRefs(cwd)).toHaveLength(1);
+        release();
+        await ended;
+        expect(await privateRefs(cwd)).toEqual([]);
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
   });
 
   it("retains resumable history for every in-memory session and repository", async () => {

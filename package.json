@@ -29,7 +29,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "omp": {
     "extensions": [
@@ -42,7 +42,6 @@
     ]
   },
   "files": [
-    "index.js",
     "dist",
     "docs",
     "README.md",
@@ -82,10 +81,5 @@
     "prettier": "^3.0.0",
     "typescript": "^5.0.0",
     "vitest": "^4.1.12"
-  },
-  "overrides": {
-    "@oh-my-pi/pi-coding-agent": {
-      "puppeteer-core": "^25.13.0"
-    }
   }
 }

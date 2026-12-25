@@ -13,11 +13,24 @@ import {
   recordSessionId,
   stateOf,
 } from "./controller.js";
-import { isMainSession, runShutdownHousekeeping } from "./housekeeping.js";
+import {
+  isMainSession,
+  pendingFinalizes,
+  resweepRetention,
+  retentionResweepIntervalMs,
+  runShutdownHousekeeping,
+} from "./housekeeping.js";
 import type { SessionNavigation } from "./navigation.js";
 import type { ExtensionServices } from "./services.js";
 import { agentEnd, settleContinuation } from "./turn-end.js";
-import { beforeAgentStart, releasePending, toolCall } from "./turn-start.js";
+import {
+  agentStart,
+  beforeAgentStart,
+  dropTurn,
+  releasePending,
+  restoresSettled,
+  toolCall,
+} from "./turn-start.js";
 
 /** Why `/undo` or `/redo` cannot run now, or the navigation to run it on. */
 export type CommandNavigation =
@@ -40,14 +53,16 @@ export type SessionRegistry = {
     event: { oldLeafId: string | null; newLeafId: string | null },
   ): Promise<void>;
   rememberNavigationSource(event: unknown, ctx: AnyContext): void;
-  adoptSwitchedSession(typed: AnyContext): Promise<void>;
+  /** `cutsOffRun`: the switch ended any run of the session left (`/new`,
+   *  `/resume`); a fork or branch does not. */
+  adoptSwitchedSession(typed: AnyContext, cutsOffRun: boolean): Promise<void>;
   beforeAgentStart(typed: AnyContext): Promise<void>;
-  agentStart(): void;
+  agentStart(typed: AnyContext): Promise<void>;
   toolCall(typed: AnyContext): Promise<void>;
   agentEnd(typed: AnyContext, willContinue?: boolean): Promise<void>;
   settleContinuation(typed: AnyContext): Promise<void>;
   /** `leftSession`: a committed `/new`, `/resume` or fork (Pi), which clears redo. */
-  shutdown(leftSession?: boolean): Promise<void>;
+  shutdown(typed: AnyContext, leftSession?: boolean): Promise<void>;
 };
 
 /** Every session of this extension copy: session lifecycle events, switching
@@ -66,19 +81,26 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   // there is a cache entry, not liveness.
   const HEARTBEAT_INTERVAL_MS = 10 * 60 * 1000;
   const heartbeatTimer = setInterval(() => {
-    const tracked = new Set<string>([
-      ...[...sessions].flatMap(([id, s]) => (s.navigation === undefined ? [] : [id])),
-      ...[...sessions].flatMap(([id, s]) => (s.initialization === undefined ? [] : [id])),
-      ...[...sessions].flatMap(([id, s]) => (s.pending === undefined ? [] : [id])),
-    ]);
-    for (const sessionId of tracked) {
-      const backend = sessions.get(sessionId)?.backend;
-      if (!backend || backend.kind === "session") continue;
+    // Index lease dirs too: the temp sweep deletes ones untouched for 24h.
+    void services.leasePool.touchLeases();
+    for (const [sessionId, { navigation, initialization, turn, backend }] of sessions) {
+      if (!navigation && !initialization && turn?.phase !== "ready") continue;
+      if (backend?.kind !== "git") continue;
       const sessionHash = checkpointNamespace(sessionId);
       void touchSessionHeartbeat(historyDirectory(backend.repository), sessionHash);
     }
   }, HEARTBEAT_INTERVAL_MS);
   heartbeatTimer.unref();
+
+  // Snapshots of secrets (.env) must not outlive the retention promise in a
+  // process that stays up for days: re-run the expiry sweep on a slow timer.
+  const retentionTimer = setInterval(
+    () => {
+      if (services.flags.servesMainSession) void resweepRetention(services);
+    },
+    retentionResweepIntervalMs(services.retentionDays, HEARTBEAT_INTERVAL_MS),
+  );
+  retentionTimer.unref();
 
   const navigations = (): SessionNavigation[] =>
     [...sessions.values()].flatMap((s) => (s.navigation === undefined ? [] : [s.navigation]));
@@ -116,7 +138,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     // still unclaimed. Navigating now would revert the turn before it, and
     // the late finalize would then record this turn over the undone branch.
     if (
-      services.flags.runOpen &&
+      services.flags.run === "open" &&
       (await timedOutAfter(services.runEnd.promise, services.captureDeadlineMs))
     ) {
       return { status: "finalizing" };
@@ -129,26 +151,34 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const idleBy = Date.now() + services.captureDeadlineMs;
     while (!typed.isIdle() && !services.flags.closing && Date.now() < idleBy) await sleep(50);
     // Idle with a turn still held for a continuation: it was skipped, or
-    // waits on async work. Record it before navigating past it.
-    await settleContinuation(services, typed);
+    // waits on async work. Record it before navigating past it. Bounded like
+    // the guards below: its after-snapshot alone may take the 25 s finalize
+    // deadline (every turn under Pi < 0.80.4), and it stays in `finalize`.
+    if (await timedOutAfter(settleContinuation(services, typed), services.captureDeadlineMs)) {
+      return { status: "finalizing" };
+    }
     // Read after the waits: the turn they waited on can be what moved the
     // session to a new id.
     const state = sessions.get(liveSessionId(services, typed));
     // Every session's: a session left by /new or /resume may still be taking
     // its after-snapshot of the shared workspace, and a restore written under
-    // it would land in that session's checkpoint. Finalizes never reject.
-    const finalizes = [...sessions.values()].flatMap((s) =>
-      s.finalize === undefined ? [] : [s.finalize],
-    );
+    // it would land in that session's checkpoint.
+    const finalizes = pendingFinalizes(services);
     const guards: [Promise<unknown> | undefined, "capturing" | "finalizing"][] = [
-      [state?.capture?.complete, "capturing"],
+      [state?.capture?.captured, "capturing"],
       [finalizes.length > 0 ? Promise.all(finalizes) : undefined, "finalizing"],
     ];
     for (const [work, status] of guards) {
       if (work && (await timedOutAfter(work, services.captureDeadlineMs))) return { status };
     }
     const navigation = await ensureNavigation(services, typed);
-    return navigation ? { status: "ready", navigation } : { status: "closing" };
+    if (!navigation) return { status: "closing" };
+    // The session moved and a turn began finalizing during the wait above: the
+    // navigation is still the old folder's, and would restore files there.
+    if (sessions.get(liveSessionId(services, typed))?.backend?.cwd !== typed.cwd) {
+      return { status: "finalizing" };
+    }
+    return { status: "ready", navigation };
   }
 
   async function suspendDetached(
@@ -167,13 +197,8 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
 
   async function drainState(): Promise<void> {
     const detachedNavigations = navigations();
-    const detachedPending = [...sessions.values()].flatMap((s) =>
-      s.pending === undefined ? [] : [s.pending],
-    );
-    for (const s of sessions.values()) {
-      s.navigation = undefined;
-      s.pending = undefined;
-    }
+    const detachedPending = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
+    for (const s of sessions.values()) s.navigation = undefined;
     await suspendDetached(detachedNavigations, detachedPending);
   }
 
@@ -200,7 +225,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   async function drainLeftSession(typed: AnyContext, sessionId: string): Promise<void> {
     const state = stateOf(services, sessionId);
     for (;;) {
-      const busy = state.finalize ?? state.initialization ?? state.capture?.complete;
+      const busy = state.finalize ?? state.initialization ?? state.capture?.captured;
       if (!busy) break;
       await Promise.allSettled([busy]);
     }
@@ -210,11 +235,9 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     if (recordSessionId(services, state, sessionId) !== sessionId) return;
     const navigation = state.navigation;
     const backend = state.backend;
-    const left = state.pending;
+    const left = dropTurn(state);
     state.navigation = undefined;
-    state.pending = undefined;
     state.backend = undefined;
-    state.turnStartLeaf = undefined;
     // Nothing in flight (the loop above) and nothing left: drop the record, as
     // a later resume rebuilds it. Only this exact record: a concurrent release
     // of the same id may already have replaced it with a resumed session's.
@@ -246,14 +269,11 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     if (!isMainSession(services, typed)) return;
     const sessionId = liveSessionId(services, typed);
     const state = stateOf(services, sessionId);
-    const previousPending = state.pending;
-    state.pending = undefined;
-    if (previousPending) await releasePending(services, previousPending);
-    state.turnStartLeaf = undefined;
+    const abandoned = dropTurn(state);
     // An in-flight capture for this session no longer belongs to a live turn:
     // it self-releases on completion via the identity check in beginCapture.
     state.capture = undefined;
-    state.beforeSnapshotGate = undefined;
+    if (abandoned) await releasePending(services, abandoned);
     if (services.flags.closing) return;
     await initializeNavigation(services, typed, true);
   }
@@ -279,7 +299,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
   // The host emits no `session_start` for the session it switched to, so its
   // navigation is built here, before any turn: built lazily by that turn's
   // finalize, it would rebuild a branch that already holds the turn.
-  async function adoptSwitchedSession(typed: AnyContext): Promise<void> {
+  async function adoptSwitchedSession(typed: AnyContext, cutsOffRun: boolean): Promise<void> {
     if (services.flags.closing) return;
     if (!isMainSession(services, typed)) return;
     const sourceSessionId = services.flags.pendingNavigationSourceSessionId;
@@ -289,6 +309,12 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     // `liveSessionId` finds it and never refiles the source's (see there).
     const sessionId = liveSessionId(services, typed);
     stateOf(services, sessionId);
+    // OMP sends no `agent_end` for a run it cut off, except on a same-id
+    // reload: left `open`, `/undo` would wait for one and refuse.
+    if (cutsOffRun && sourceSessionId !== sessionId) {
+      services.flags.run = "idle";
+      services.runEnd.resolve();
+    }
     services.flags.pendingNavigationSourceSessionId = null;
     // Live again (a same-id reload, or a resume of a session still being left).
     services.leavingSessions.delete(sessionId);
@@ -311,8 +337,11 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     await ensureNavigation(services, typed);
   }
 
-  function shutdown(leftSession = false): Promise<void> {
+  function shutdown(typed: AnyContext, leftSession = false): Promise<void> {
     if (shutdownPromise) return shutdownPromise;
+    // The continuation a held turn waits for never starts now. Synchronous up
+    // to its registered finalize, which the drain below waits on.
+    void settleContinuation(services, typed);
     // Captured before the detach below. Pi replaces this copy on `/new`,
     // `/resume` and fork; like OMP's `adoptSwitchedSession`, the session left
     // loses its redo. Pi's copy serves one session, so this is that session's.
@@ -323,55 +352,42 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const leftNavigations = leftSession ? navigations() : [];
     services.flags.closing = true;
     services.flags.pendingNavigationSourceSessionId = null;
-    const detachedNavigations = navigations();
-    const detachedPending = [...sessions.values()].flatMap((s) =>
-      s.pending === undefined ? [] : [s.pending],
-    );
-    for (const s of sessions.values()) {
-      s.navigation = undefined;
-      s.initialization = undefined;
-      s.pending = undefined;
-    }
+    const unclaimed = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
     shutdownPromise = (async () => {
       clearInterval(heartbeatTimer);
+      clearInterval(retentionTimer);
       // Priority order: whatever OMP's cap cuts off runs on in the background
       // and is lost only if the process exits first.
       const teardown = (async () => {
-        try {
-          // First, and never cut short: `suspend` below empties a navigation
-          // outside its queue, and a suspended navigation never saves. An
-          // invalidation landing after it would be dropped, keeping the
-          // stored redo the user just left behind.
-          await Promise.allSettled(
-            leftNavigations.map((navigation) => navigation.invalidateRedo()),
-          );
-          // Then local cleanup: idle index leases (a checked-out one may sit
-          // under a running git) and the runtime directory.
-          await Promise.all([
-            services.leasePool.releaseAll({ inUse: false }),
-            services.runtimeStore.shutdown(),
-          ]);
-          await suspendDetached(detachedNavigations, detachedPending);
-          // Turn work only, never gcs or sweeps. A capture or finalize still
-          // running after this releases its own checkpoint on completion
-          // (closing is set); the boot sweep reclaims an index it leaves behind.
-          await timedOutAfter(
-            Promise.allSettled([
-              ...services.activeOperations,
-              ...[...sessions.values()].flatMap((s) =>
-                s.finalize === undefined ? [] : [s.finalize],
-              ),
-            ]),
-            SHUTDOWN_TURN_DRAIN_MS,
-          );
-          await services.leasePool.releaseAll();
-          await drainState();
-          await services.ownerRegistry.shutdown();
-        } finally {
-          // Even when a step above rejected: a failed subagent shutdown must
-          // not pin its pool in `livePools` for the process's lifetime.
-          services.leasePool.dispose();
-        }
+        // First, and never cut short: `drainState` below suspends every
+        // navigation outside its queue, and a suspended navigation never
+        // saves. An invalidation landing after it would be dropped, keeping
+        // the stored redo the user just left behind.
+        await Promise.allSettled(leftNavigations.map((navigation) => navigation.invalidateRedo()));
+        // Then local cleanup: idle index leases (a checked-out one may sit
+        // under a running git) and the runtime directory.
+        await Promise.all([
+          services.leasePool.releaseAll({ inUse: false }),
+          services.runtimeStore.shutdown(),
+        ]);
+        // Turn work only, never gcs or sweeps. The navigations stay attached
+        // meanwhile: a finalize done by then records its turn, so the next
+        // process can undo its files.
+        await timedOutAfter(
+          Promise.allSettled([
+            ...unclaimed.map((checkpoint) => releasePending(services, checkpoint)),
+            ...services.activeOperations,
+            ...pendingFinalizes(services),
+          ]),
+          SHUTDOWN_TURN_DRAIN_MS,
+        );
+        // A finalize still running releases its own checkpoint on completion,
+        // as does a capture (closing is set); the boot sweep reclaims an
+        // index one leaves behind.
+        services.flags.finalizesCut = true;
+        await services.leasePool.releaseAll();
+        await drainState();
+        await services.ownerRegistry.shutdown();
       })();
       // A git step that overran the budget must not cost the checked-out
       // leases: drop them now, filesystem only.
@@ -398,12 +414,18 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       // that turn; no event marks the cancel any sooner.
       if (isMainSession(services, typed)) services.flags.pendingNavigationSourceSessionId = null;
       await settleContinuation(services, typed);
+      // The whole command, not just its file writes: the turn starts at the
+      // leaf a running undo or redo lands on.
+      await timedOutAfter(restoresSettled(services), services.toolCallDeadlineMs);
       await beforeAgentStart(services, typed);
     },
-    agentStart: () => {
-      if (!services.flags.runOpen) services.runEnd = Promise.withResolvers<void>();
-      services.flags.runOpen = true;
-      services.flags.continuing = false;
+    // Leaves `pendingNavigationSourceSessionId` set, unlike a prompt: OMP can
+    // start a scheduled retry while a switch still awaits its pre-event, and
+    // the switch would then lose the session it leaves.
+    agentStart: (typed) => {
+      if (services.flags.run !== "open") services.runEnd = Promise.withResolvers<void>();
+      services.flags.run = "open";
+      return agentStart(services, typed);
     },
     toolCall: (typed) => toolCall(services, typed),
     agentEnd: (typed, willContinue) => agentEnd(services, typed, willContinue),

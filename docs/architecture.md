@@ -23,7 +23,8 @@ type-only rule for `host/`).
                   │
    L1  infra/     (git process, paths, fs, async, logging, parsers)
 
-   L0  src/types.ts, src/host-contract.ts   (types and constants only; importable by every layer)
+   L0  src/types.ts, src/shared-texts.ts, src/host-contract.ts
+       (types, constants and texts only; importable by every layer)
 ```
 
 ## Allowed imports
@@ -34,6 +35,7 @@ host package types.
 | Importing folder / file                | May import from                                                            |
 | -------------------------------------- | -------------------------------------------------------------------------- |
 | `src/types.ts`, `src/host-contract.ts` | `@oh-my-pi/pi-coding-agent` (type-only), each other                        |
+| `src/shared-texts.ts`                  | `src/types.ts`                                                             |
 | `src/infra/`                           | L0                                                                         |
 | `src/store/` (incl. `maintenance/`)    | `infra/`, L0                                                               |
 | `src/snapshot/`                        | `store/`, `infra/`, L0                                                     |
@@ -48,22 +50,22 @@ host package types.
 
 ```
 src/
-├── index.ts                     package entry: default + type + deprecated re-exports
+├── index.ts                     package entry: default + type
 ├── extension.ts                 ompUndoRedo(): builds services, registry, registers events/commands
 ├── types.ts                     shared domain types
+├── shared-texts.ts              texts host/ and session/ share: UNAVAILABLE_TEXTS, manualRestoreMessage, TROUBLESHOOTING_URL
 ├── host-contract.ts             host assumptions: deadlines, AnyContext, landing rule, session_exit
 │
 ├── infra/
-│   ├── compat.ts                Promise.withResolvers polyfill (Node 20)
-│   ├── async.ts                 timedOutAfter, track
-│   ├── fs.ts                    writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
+│   ├── async.ts                 withRetry, timedOutAfter, track
+│   ├── fs.ts                    pathExists, writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
 │   ├── paths.ts                 canonicalCwd, store/runtime root resolution, checkpointNamespace
-│   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG)
-│   ├── git-parse.ts             parseRefLines
-│   └── git-runner.ts            createGitRunner (spawn, timeouts, env sanitizing, Windows), invoke, run
+│   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG), logFailure, reportFailure
+│   ├── git-parse.ts             parseRefLines, parseTreeChanges
+│   └── git-runner.ts            createGitRunner (spawn, timeouts, env sanitizing, Windows), invoke, invokeRecords, run
 │
 ├── store/
-│   ├── refs.ts                  ref namespace, gc-pending mark, batched/loose ref deletion
+│   ├── refs.ts                  ref namespace and listing, gc-pending mark, batched/loose ref deletion
 │   ├── discovery.ts             resolveRepository (rev-parse → DiscoveredRepository)
 │   ├── setup.ts                 store creation shared by both kinds (concurrent setup, retries)
 │   ├── git-store.ts             Git-mode store: ensureGitSnapshotStore, runner env (alternates)
@@ -73,15 +75,16 @@ src/
 │   ├── owners.ts                CheckpointOwnerRegistry: leases, liveness, stale-owner cleanup
 │   ├── backend.ts               resolveBackend: git / private / session-only
 │   └── maintenance/
+│       ├── lock.ts              withStoreLock: one maintenance job per store across processes
 │       ├── gc.ts                runPrivateGc, runCaptureGc, storeNeedsGc, GcQueue
 │       ├── eviction.ts          evictStalePrivateRepos, storeSource
-│       ├── temp-sweep.ts        sweepOrphanTempIndexes
-│       └── legacy.ts            legacy snapshot migration (refs an earlier version left in .git)
+│       └── temp-sweep.ts        sweepOrphanTempIndexes
 │
 ├── snapshot/
 │   ├── markers.ts               commit-message markers, autocrlf helpers, OutsideSnapshot
 │   ├── index-leases.ts          alternate-index lease pool (IndexLeasePool, one per extension copy)
 │   ├── tree.ts                  build one snapshot commit (fresh or from a lease)
+│   ├── nested-files.ts          files a turn moved out of a nested repository
 │   ├── checkpoint-refs.ts       checkpoint ref names, promotion, release
 │   ├── capture.ts               prepareBeforeTurn, finishAfterTurn
 │   ├── restore-scope.ts         which paths a restore may touch
@@ -106,6 +109,7 @@ src/
 │   ├── recovery.ts              settle an undo/redo cut short by a crash
 │   ├── services.ts              ExtensionServices: shared deps + process-wide sets/flags
 │   ├── controller.ts            SessionState record + navigation initialization
+│   ├── turn.ts                  Turn: one turn's phase and checkpoint, every phase change
 │   ├── turn-start.ts            before_agent_start + tool_call logic, capture tracking
 │   ├── turn-end.ts              agent_end logic, deferred finalize
 │   ├── housekeeping.ts          boot/shutdown housekeeping, retention sweep orchestration
@@ -123,8 +127,8 @@ src/
   host release changes behavior, read this file first.
 - **`store/`**: a snapshot store is the extension's own bare repository (Git mode borrows the
   user's objects through alternates; Private-Git owns a worktree-less repository per workspace).
-  `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished, orphaned
-  temp directories, and code that exists only for upgrades from old versions.
+  `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished, and orphaned
+  temp directories.
 - **`snapshot/`**: the two snapshots of a turn and restoring one over the worktree. Commit-message
   markers are the single source of what a snapshot left out.
 - **`history/`**: the per-session history file in a store, its schema, expiry and liveness.
@@ -132,10 +136,62 @@ src/
 - **`session/`**: one `SessionState` record per session in `ExtensionServices.sessions`. A session
   left by `/new`, `/resume`, fork or handoff has its record deleted once its in-flight work settles
   (`releaseLeftSession`); a later resume rebuilds it. `services.ts` holds data only; logic lives in
-  the other session modules, which take `services` as their first parameter.
+  the other session modules, which take `services` as their first parameter. See
+  [Turn phases](#turn-phases).
 - **`host/`**: the only place that calls `pi.on` and `pi.registerCommand`. Each handler delegates to
   the `SessionRegistry` (`session/registry.ts`); from the rest of `session/`, `host/` imports only
   the `ExtensionServices` and `SessionNavigation` types (`npm run lint` enforces this).
+
+## Turn phases
+
+Each prompt gets one `Turn` (`session/turn.ts`), which holds its before-turn checkpoint and one
+phase:
+
+| Phase        | Meaning                                                                          | Next                                         |
+| ------------ | -------------------------------------------------------------------------------- | -------------------------------------------- |
+| `opening`    | Started; the before-snapshot is not running yet                                  | `capturing`, `ready`, `finalizing`, `closed` |
+| `capturing`  | The before-snapshot is running (past its deadline, the agent runs too)           | `ready`, `finalizing`, `closed`              |
+| `ready`      | Holds its checkpoint until `agent_end`                                           | `finalizing`, `closed`                       |
+| `finalizing` | `agent_end` claimed it; only its finalize takes the checkpoint                   | `closed`                                     |
+| `closed`     | Finalized, or abandoned (a new prompt, a session start or shutdown came instead) |                                              |
+
+The phase is per turn, not per session, because turns overlap: after a slow snapshot one turn can
+still be finalizing, and another capturing, when the next starts. `SessionState` therefore names
+the latest turn (`turn`), the one whose before-snapshot is running (`capture`) and the last
+finalize (`finalize`). A checkpoint belongs to the `Turn` that captured it. A prompt started again
+from the same leaf before any run (OMP repeats `before_agent_start` for one prompt when its base
+system prompt changed meanwhile) is the same `Turn` while its snapshot is still running. Once that
+snapshot finished, the prompt gets a new `Turn` and a new snapshot, over the same index: files the
+user edited in between must not count as the turn's.
+
+OMP stops waiting for `before_agent_start` after 30 s and runs the turn, which can then still be
+`opening` when git hangs. Its first tool call, or its `agent_end`, rules the snapshot out: the turn
+is recorded session-only.
+
+A run with no prompt of its own (`/retry`, an agent-initiated wake) sends no `before_agent_start`:
+its `agent_start` opens the `Turn`, unless it continues one still open. OMP does not wait for that
+handler, so tool calls also wait while such a turn is `opening`, within their usual limit. Nor does
+it queue `tool_call` behind the extension's running handlers, as it does `agent_start`, so the run's
+first tool call can come before its turn. A tool called with no turn open therefore rules out the
+snapshot of a turn the next `agent_start` opens: the snapshot could already hold the tool's edits.
+
+The host's agent loop is separate and one per extension copy: `flags.run` is `idle`, `open`, or
+`held` (between loops of one run, for a continuation). OMP sends no `agent_end` for a run that `/new`
+or `/resume` cuts off, so the switch itself sets `idle`; a fork leaves the run going.
+
+OMP also announces a continuation while a background job or subagent runs, so the turn is `held`
+until its result is handled; after a user interrupt it does not, and the turn ends at once. The
+user's edits while it is held land in the after-snapshot with the job's: the two cannot be told
+apart, and ending the turn at the reply would leave the job's edits in no turn.
+
+Shutdown ends a turn still `held`, then waits up to 1 s for the turns still finalizing. One recorded
+by then keeps its file undo after a restart; a later one releases its checkpoint. OMP stops waiting
+for the shutdown handler after 2 s, and the releases that follow need the rest. A turn whose run is
+still `open` is dropped: OMP stops the agent only after the handler, so its files may still change.
+
+`Turn`'s methods and `agentEnd` (`session/turn-end.ts`) are never `async`: ending the run, claiming
+the turn and registering its finalize are one step an `await` must not split. `npm run lint`
+enforces this (`eslint.config.mjs`: the `synchronous(...)` entries).
 
 ## Snapshot behavior
 
@@ -169,15 +225,33 @@ instead of re-hashing the workspace.
 
 ### Snapshot timing
 
-Every wait has a limit; hosts embedding the extension can change the defaults. All stay under OMP's
-30 s limit on extension handlers, so a very large or slow workspace cannot time the extension out.
+Every wait has a limit; hosts embedding the extension can change the defaults. Each stays under OMP's
+30 s limit on extension handlers, so a very large or slow workspace cannot time the extension out. A
+prompt sent during an undo or redo is the exception: its waits add up (25 s, then 3 s for its own
+snapshot, plus resolving the repository). If OMP stops waiting for it, the turn is at worst recorded
+session-only.
 
 | What waits                                                                                | Limit              | When the limit is reached                                                                                                                                |
 | ----------------------------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Prompt start (`before_agent_start`) and turn end (`agent_end`), for an in-flight snapshot | 3 s                | The snapshot keeps running in the background; the turn's undo boundary is recorded when it finishes.                                                     |
-| `/undo` and `/redo`, for an in-flight snapshot or any session's unfinished after-snapshot | 3 s                | Nothing changes; the command says to try again shortly instead of acting on a half-recorded state.                                                       |
+| `/undo` and `/redo`, for an in-flight snapshot or any session's unfinished after-snapshot | 3 s per wait       | Nothing changes; the command says to try again shortly instead of acting on a half-recorded state.                                                       |
 | Each tool call, for the turn's before-snapshot                                            | 25 s per tool call | The tool runs; the snapshot is discarded and the turn is recorded session-only, so `/undo` moves the conversation back and says files were not restored. |
+| Prompt start (`before_agent_start`), for a running `/undo` or `/redo`                     | 25 s               | The turn starts, but its before-snapshot, and with it the turn's tool calls, still wait for the command.                                                 |
 | Turn end (`agent_end`), for the after-snapshot and history write                          | 25 s               | They finish in the background.                                                                                                                           |
+| Shutdown (`session_shutdown`), for unfinished after-snapshots and history writes          | 1 s                | After a restart, `/undo` moves the conversation back over those turns but cannot restore their files.                                                    |
+
+A before-snapshot never starts while an undo or redo runs in any session of the process: it would
+record half-restored files as the pre-turn state. A run with no prompt of its own holds only its
+tool calls for that, not its `agent_start` handler: OMP delivers the undo's own
+`session_before_tree` after that handler, so each would wait for the other. Such a run, and a prompt
+that outwaited the command, keeps the leaf it started from: if the undo then moves the conversation,
+undoing that turn restores the right files but lands on the undone branch.
+
+The host decides which of the two wins. OMP 19.4.6 hands the prompt back once the undo moved the
+session. Pi's terminal UI starts no typed prompt while a command runs, so there only RPC and SDK
+clients can overlap the two: Pi 1.11.0 then refuses to move the session, so the undo puts its files
+back, reports that it was cancelled, and the prompt starts from there; Pi 0.73.1 moves the session,
+and the prompt starts where the undo landed.
 
 Tools wait because a tool that edits a file before Git has read it would make the snapshot record
 the edit as the pre-turn state; recording the turn session-only is safer than restoring a wrong
@@ -194,6 +268,12 @@ are reconstructed from the active session branch as session-only checkpoints, wi
 (`history/reconstruct.ts`). The file is capped at 4 MiB, roughly 9,000 Git turns: a session that
 outgrows it keeps the checkpoint at the cursor and drops the oldest turns first; their snapshots
 stay until retention removes the session.
+
+Linked worktrees share a store, so a session used in several has one file for all of them: the turns
+of the worktree saved last at the top level, where 1.8.1 and older read them, the others' in
+`otherWorktrees`. A load takes the turns of its own worktree and every save writes the others' back,
+without their redo. When the file is full they are dropped first. A process that has the session open
+in one worktree while another process saves it in a second one still overwrites that save.
 
 OMP 18.20+ moves a session it cannot keep writing (another live process holds its file, or the
 file changed on disk) to a new session id with no event; the new header's `continuationOf` names
@@ -216,6 +296,14 @@ idle process keeps beating the old id's liveness marker until then (or until it 
 delays that history's expiry. Until its first write the host has not moved a resumed session, so
 an `/undo` there still saves to the old id's file, which another process may also own.
 
+OMP's `/move`, `/wt` and `!cd` change `ctx.cwd` and keep the session, again with no event, so
+`SessionState.backend` records the folder it was resolved for. At a turn start, `/undo` or `/redo`
+in another folder, `followFolder` (`session/controller.ts`) rebuilds the navigation there: earlier
+turns are session-only, the old folder's stored history keeps its turns but loses its redo, and its
+liveness marker is released. Moving within one worktree keeps the navigation. While the old folder's
+last turn is still finalizing after 3 s, a new turn is recorded session-only, a command refuses, and
+the next one tries again. A turn is always recorded in the navigation of the folder it started in.
+
 Before restoring files, `/undo` and `/redo` save a restore intent next to the history. On the next
 load `session/recovery.ts` checks whether the restore patch still applies from either snapshot:
 from the source means nothing changed, from the target moves the cursor, from neither leaves the
@@ -228,7 +316,9 @@ it points at, and `git apply` writes and deletes through it without its "beyond 
 check firing. Before `git apply --check`, `applyPatch` (`snapshot/restore.ts`) passes every path
 the restore touches to `pathsBeyondLinks` (`snapshot/restore-scope.ts`), which `lstat`s each
 directory above it inside the worktree, once per directory (Node reports junctions as symlinks).
-Any link there makes the result `linked`: nothing is written, and the check-only probe of
+Any link there makes the result `linked`, unless the same patch deletes or replaces that symlink
+(a folder swapped for a link, or the reverse): then git unlinks it before writing below it. On
+`linked` nothing is written, and the check-only probe of
 `session/recovery.ts` does not count the restore as applicable. The path itself is not checked, so
 a tracked symlink is still restored as a link. A runner without `cwd` gets the worktree from
 `git rev-parse --show-toplevel`. The scan reads the disk once: a link created between it and
@@ -293,6 +383,27 @@ only draws a warning and exit 0, and its index entries are dropped or left stale
 records it as an unreadable directory marker, and restores pin the folder and every path under it
 the same way, in both directions, and report it as not restored.
 
+In a sparse checkout (Git 2.34+), snapshots also cover what is on disk outside it. The files it
+leaves out keep their `HEAD` entry, marked skip-worktree in the temporary index so that
+`git add --sparse` does not take them for deleted. A file is one of those when it is missing from
+disk and the user's own index has that mark on it. The marks hold for one set of patterns: when they
+change, the next snapshot starts a new index (`sparseCheckout`, `markAbsentEntries` in
+`snapshot/tree.ts`).
+
+In a partial clone with a sparse checkout, snapshots name the files outside it without holding them:
+git would download each one the moment it looked for it. So there `write-tree` runs with
+`--missing-ok`, `read-tree` runs inside the store, which has no remote to fetch from, and the store's
+gc counts the missing files as promised by a remote (`isPartialClone` in `store/git-store.ts`).
+Because `--missing-ok` also hides a file the store's gc has deleted, a reused index is checked for
+those separately.
+
+A nested repository is recorded as a gitlink, or a marker when it has no commit, never its files.
+Restores pin every path under one that either snapshot saw, so a turn that adds or removes its
+`.git` cannot make undo delete its files. For files moved out of one, the before-snapshot keeps in
+memory the identity (device, inode, times) of every file inside, except in folders named in the
+built-in ignore list. An added file with such an identity that left its old place is recorded as a
+marker in the after-snapshot, and restores pin it too (`snapshot/nested-files.ts`).
+
 Each capture copies into the store every snapshot object the user's `HEAD` does not reach (content
 of a reset or amended commit, a staged-then-dropped file, an old version a file was reverted to),
 and before every store gc the extension packs every snapshot object `HEAD` then does not reach into
@@ -303,23 +414,20 @@ Content `HEAD` reached at capture time stays shared until a store gc finds `HEAD
 reaching it, so capture never copies the repository; rewriting that history and pruning it before
 then (`git filter-repo` and BFG do both in one run) loses it.
 
-Snapshots that earlier versions kept in the repository (refs under `refs/omp-undo-redo/`, files
-under `.git/omp-undo-redo/`) are moved into the store and deleted from the repository on the next
-session start (`store/maintenance/legacy.ts`).
-
 ### Retention and liveness
 
 "In use" is enforced across processes: every history load/save touches a liveness marker
-(`.active.<sessionHash>`, fresh for 24 hours) in the shared history directory, a background
-interval re-asserts it for all locally active sessions every 10 minutes, and retention sweeps skip
-any session with a fresh marker — including sweeps started by another process sharing the same
-repository or store. The marker names its writer (pid and runtime scope: boot, plus PID namespace on
-Linux); a stale marker whose writer shares this process table and is not proven gone (ESRCH) counts
-as live, so an owner suspended or asleep on the same machine keeps its history, as does a marker
-hidden by any error other than a missing marker or history path (`ENOENT`, `ENOTDIR`). Another
-container's or machine's marker ages by mtime alone. A session left by a switch has that claim
-cleared and ages by mtime again. Expired `*.expired.json` tombstones are pruned after twice the
-retention period (default 4 days) so the history directory does not grow without bound.
+(`.active.<sessionHash>`, fresh for 24 hours or a shorter retention, but at least 30 minutes) in the
+shared history directory, a background interval re-asserts it for all locally active sessions every
+10 minutes, and retention sweeps skip any session with a fresh marker — including sweeps started by
+another process sharing the same repository or store. The marker names its writer (pid and runtime
+scope: boot, plus PID namespace on Linux); a stale marker whose writer shares this process table and
+is not proven gone (ESRCH) counts as live, so an owner suspended or asleep on the same machine keeps
+its history, as does a marker hidden by any error other than a missing marker or history path
+(`ENOENT`, `ENOTDIR`). Another container's or machine's marker ages by mtime alone. A session left by
+a switch has that claim cleared and ages by mtime again. Expired `*.expired.json` tombstones are
+pruned after twice the retention period (default 4 days) so the history directory does not grow
+without bound.
 
 In Git workspaces, expiration removes the session's history refs under
 `refs/omp-undo-redo/history/<sessionHash>/` and its history file inside the repository's snapshot
@@ -331,7 +439,9 @@ The first session start of every OMP process also sweeps _every_ store under `<s
 not only the current workspace's, so a workspace that is never reopened still has its dormant
 history expired; any store that lost refs this way then gets a background
 `git gc --prune=1.hour.ago`, which deletes the expired snapshot objects while sparing objects a
-concurrent capture wrote in the last hour.
+concurrent capture wrote in the last hour. A process that stays open repeats the sweep every 12
+hours (every quarter of the retention when that is under two days, never more often than every 10
+minutes), dropping each store's cached expiry first.
 
 ### Garbage collection
 
@@ -349,8 +459,34 @@ in a repository and its linked worktrees, shares the store, so another one may b
 
 Every full gc (the sweep's, and a Git-mode store's) is preceded by a standalone
 `git prune --expire=1.hour.ago`: gc prunes only after it repacks, so a store whose repack never
-finishes (killed at its 15-minute ceiling, or with the terminal) still has its expired snapshots
-and the stale `tmp_*` files of killed repacks deleted.
+finishes (killed at its 15-minute ceiling, or on Windows with the terminal) still has its expired
+snapshots and the stale `tmp_*` files of killed repacks deleted. Before both, loose objects a power
+cut left empty are deleted: a single one fails every prune and gc.
+
+Every one of these runs through `GcQueue`, which holds the store's lock
+(`<store>/objects/info/omp-undo-redo-maintenance.lock`, `store/maintenance/lock.ts`) from the first
+step to the last, so one process at a time maintains a store and a new maintenance job only has to
+be scheduled there. Eviction holds it while it renames a store. A process that finds the lock held
+skips the store rather than waiting. The lock names its holder's pid and process table (machine,
+boot, PID namespace): a killed holder is replaced at once if it named this process table and its pid
+is free, any other once the lock is 2 hours old by the clock of the store's own filesystem, since
+machines sharing a store may disagree on the time. On a full disk, which maintenance is there to
+free, and in a store abandoned before it had an `objects/info`, the work runs without a lock unless
+another process holds one. Any other failure to write the lock skips the store.
+
+The lock is a directory with one file in it, named by its holder's random id. A process prepares
+such a directory beside it and renames it into place, which fails while the lock has a file in it.
+A dead holder's file is deleted by its own name and the directory only by `rmdir`, so neither a late
+cleanup nor a late release can remove another holder's lock.
+
+Three rules are deliberately not the lock's:
+
+- **Captures** cannot wait out a gc that may take an hour; the prune window and the pins pack cover
+  them.
+- **Store setup** has its own rule (`setupState`): a store without its setup marker counts as
+  abandoned after 10 quiet seconds. Launches racing on a new store already serialize on git's
+  `config.lock` and write the same values.
+- **Eviction's 24 idle hours** ask whether the workspace is gone for good, not who is running.
 
 `git prune` never deletes packed objects, so every deletion of a store's refs (expiry, redo
 invalidation, a discarded capture, stale-owner cleanup) first writes
@@ -358,7 +494,8 @@ invalidation, a discarded capture, stale-owner cleanup) first writes
 exists, in which case the mark stays) and deletes the claim only once it finishes. The boot sweep
 (even with `OMP_UNDO_REDO_RETENTION_DAYS=0`) gcs every store holding either file, a cruft pack, or
 objects without a single ref: a gc the exiting process cut short or never started is retried by
-the next launch.
+the next launch. An expiry whose gc is skipped because the store is locked writes the mark again,
+since the running gc may have claimed the first one before the refs were deleted.
 
 ### Eviction
 

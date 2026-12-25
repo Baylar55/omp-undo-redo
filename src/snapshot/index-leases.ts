@@ -1,10 +1,6 @@
-import { rm } from "node:fs/promises";
+import { rm, utimes } from "node:fs/promises";
 import type { GitRepository, SnapshotIndexLease } from "../types.js";
 import { checkpointNamespace } from "../infra/paths.js";
-
-/** Every pool alive in this module instance, for the test-only
- *  `releaseAllPersistentSnapshotIndices`. */
-const livePools = new Set<IndexLeasePool>();
 
 export function persistentIndexKey(repository: GitRepository, sessionId: string): string {
   return `${repository.worktree}\u0000${checkpointNamespace(sessionId)}`;
@@ -32,17 +28,6 @@ export function persistentIndexKey(repository: GitRepository, sessionId: string)
 export class IndexLeasePool {
   private readonly persistentSnapshotIndices = new Map<string, SnapshotIndexLease>();
   private readonly leasesInUse = new Map<SnapshotIndexLease, string>();
-
-  constructor() {
-    livePools.add(this);
-  }
-
-  /** Drops this pool from `livePools` once its extension copy shut down and
-   *  released its leases, so long-lived processes do not keep one pool per
-   *  finished subagent copy. */
-  dispose(): void {
-    livePools.delete(this);
-  }
 
   /** Releases the leases, idle or checked out, of `sessionIds` only.
    *  `inUse: false` keeps the checked-out ones, which a running git may still
@@ -109,6 +94,19 @@ export class IndexLeasePool {
     return lease;
   }
 
+  /** Bumps every lease directory's mtime, idle or checked out, so no
+   *  process's `sweepOrphanTempIndexes` takes a live session's index for a
+   *  crash orphan however long the session idles. */
+  async touchLeases(): Promise<void> {
+    const now = new Date();
+    await Promise.all(
+      [...this.persistentSnapshotIndices.values(), ...this.leasesInUse.keys()].map((lease) =>
+        // A lease released meanwhile has no directory left to touch.
+        utimes(lease.directory, now, now).catch(() => undefined),
+      ),
+    );
+  }
+
   markLeaseInUse(lease: SnapshotIndexLease, key: string): void {
     this.leasesInUse.set(lease, key);
   }
@@ -117,24 +115,4 @@ export class IndexLeasePool {
   leaseKeyInUse(lease: SnapshotIndexLease): string | undefined {
     return this.leasesInUse.get(lease);
   }
-}
-
-/** The pool tests pass when capturing without an extension copy. Nothing
- *  releases it at shutdown, so `src/` must always pass its copy's pool. */
-export const defaultPool = new IndexLeasePool();
-
-/** `defaultPool.releasePersistentSnapshotIndices`, for tests that capture
- *  without an extension copy. */
-export function releasePersistentSnapshotIndices(
-  sessionIds: Iterable<string>,
-  options?: { inUse?: boolean },
-): Promise<void> {
-  return defaultPool.releasePersistentSnapshotIndices(sessionIds, options);
-}
-
-/** Releases every lease of every pool in this process, idle or checked out.
- *  Only for a process that hosts no other live copy of the extension: test
- *  workers, whose sessions never shut down. */
-export async function releaseAllPersistentSnapshotIndices(): Promise<void> {
-  await Promise.all([...livePools].map((pool) => pool.releaseAll()));
 }

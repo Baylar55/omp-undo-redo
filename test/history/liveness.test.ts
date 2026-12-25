@@ -1,10 +1,11 @@
-import { access, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import type * as Fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   activeHeartbeatPath,
+  pruneStaleHeartbeats,
   releaseSessionHeartbeat,
   sessionHeartbeatIsFresh,
   touchSessionHeartbeat,
@@ -55,6 +56,32 @@ async function staleMarker(owner: object): Promise<void> {
 it("a stale marker from another runtime scope ages by mtime even if its pid is live", async () => {
   await staleMarker({ pid: process.pid, runtimeScope: "f".repeat(64) });
   expect(await sessionHeartbeatIsFresh(dir, HASH)).toBe(false);
+});
+
+it("a future-dated marker reads fresh only until a TTL after the clock is corrected", async () => {
+  await writeFile(marker, JSON.stringify({ pid: process.pid, runtimeScope: "f".repeat(64) }));
+  const yearAhead = (Date.now() + 365 * 24 * 60 * 60 * 1000) / 1000;
+  await utimes(marker, yearAhead, yearAhead);
+  expect(await sessionHeartbeatIsFresh(dir, HASH)).toBe(true);
+  expect((await stat(marker)).mtimeMs).toBeLessThanOrEqual(Date.now());
+
+  const old = (Date.now() - 3 * 24 * 60 * 60 * 1000) / 1000;
+  await utimes(marker, old, old);
+  expect(await sessionHeartbeatIsFresh(dir, HASH)).toBe(false);
+});
+
+it("pruning keeps a future-dated temp until a TTL after the clock is corrected", async () => {
+  const temp = join(dir, `.active.${HASH}.leaked.tmp`);
+  await writeFile(temp, "");
+  const yearAhead = (Date.now() + 365 * 24 * 60 * 60 * 1000) / 1000;
+  await utimes(temp, yearAhead, yearAhead);
+  await pruneStaleHeartbeats(dir);
+  expect((await stat(temp)).mtimeMs).toBeLessThanOrEqual(Date.now());
+
+  const old = (Date.now() - 3 * 24 * 60 * 60 * 1000) / 1000;
+  await utimes(temp, old, old);
+  await pruneStaleHeartbeats(dir);
+  await expect(access(temp)).rejects.toThrow();
 });
 
 it("only ESRCH proves a stale owner gone", async () => {

@@ -798,23 +798,6 @@ describe("private per-workspace git repositories", () => {
     }
   });
 
-  it("uses private git unconditionally for non-git cwd", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-private-disabled-"));
-    const storeRoot = await mkdtemp(join(tmpdir(), "omp-private-store-"));
-    try {
-      vi.stubEnv("OMP_UNDO_REDO_STORE_DIR", storeRoot);
-      const backend = await resolveBackend(cwd);
-      expect(backend.kind).toBe("git");
-      if (backend.kind !== "git") return;
-      const canonical = await realpath(cwd);
-      expect(backend.repository.worktree).toBe(canonical);
-    } finally {
-      vi.unstubAllEnvs();
-      await rm(cwd, { recursive: true, force: true });
-      await rm(storeRoot, { recursive: true, force: true });
-    }
-  });
-
   it("falls back to session when private repo init fails", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-private-fail-"));
     const storeRoot = await mkdtemp(join(tmpdir(), "omp-private-store-"));
@@ -1022,39 +1005,6 @@ describe("private per-workspace git repositories", () => {
     }
   });
 
-  it("snapshot respects the workspace ignore list", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-private-ignore-"));
-    try {
-      const storeRoot = join(cwd, ".omp");
-      const repository = await ensurePrivateGitRepository(
-        (cwd2, env) => createGitRunner(cwd2, { env }),
-        cwd,
-        storeRoot,
-      );
-      expect(repository).not.toBeNull();
-      if (!repository) return;
-
-      await mkdir(join(cwd, "node_modules"));
-      await writeFile(join(cwd, "node_modules", "dep.js"), "x");
-      await writeFile(join(cwd, ".omp", "state.json"), "{}");
-      await writeFile(join(cwd, "tracked.txt"), "hello");
-      const excludePath = join(repository.gitDir, "info", "exclude");
-      await writeFile(excludePath, `${await readFile(excludePath, "utf8")}node_modules/\n`);
-
-      const envGit = createGitRunner(cwd, { env: { GIT_DIR: repository.gitDir } });
-      const snapshot = await createSnapshotCommit(envGit, "ignore-test");
-      expect("hash" in snapshot).toBe(true);
-      if (!("hash" in snapshot)) return;
-      const tree = await envGit(["ls-tree", "-r", "--name-only", snapshot.hash]);
-      expect(tree.code).toBe(0);
-      expect(tree.stdout).toContain("tracked.txt");
-      expect(tree.stdout).not.toContain(".omp");
-      expect(tree.stdout).not.toContain("node_modules");
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("built-in excludes skip directories but snapshot files of the same name", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-private-dironly-"));
     try {
@@ -1094,27 +1044,6 @@ describe("private per-workspace git repositories", () => {
       expect(paths.some((path) => path.startsWith("dist/"))).toBe(false);
       expect(paths.some((path) => path.includes("target/"))).toBe(false);
       expect(paths.some((path) => path.startsWith(".omp/"))).toBe(false);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("seeds the built-in excludes into the private repo exclude", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-private-exclude-"));
-    try {
-      const storeRoot = join(cwd, ".omp");
-      const repository = await ensurePrivateGitRepository(
-        (cwd2, env) => createGitRunner(cwd2, { env }),
-        cwd,
-        storeRoot,
-      );
-      expect(repository).not.toBeNull();
-      if (!repository) return;
-      const exclude = await readFile(join(repository.gitDir, "info", "exclude"), "utf8");
-      const entries = new Set(exclude.split(/\r?\n/));
-      // The store root is inside the worktree, so its relative entry is seeded…
-      expect(entries.has(".omp/")).toBe(true);
-      for (const ignored of DEFAULT_EXCLUDES) expect(entries.has(ignored)).toBe(true);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

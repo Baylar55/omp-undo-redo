@@ -1,20 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, utimes } from "node:fs/promises";
 import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import type { GitRepository, GitRunner, GitCommandResult, OwnershipMode } from "../types.js";
-import { parseRefLines } from "../infra/git-parse.js";
+import type { GitRepository, GitRunner, OwnershipMode } from "../types.js";
+import { timedOutAfter } from "../infra/async.js";
 import type { RefSpec } from "../infra/git-parse.js";
-import { writeExclusive } from "../infra/fs.js";
-import { deleteRefsBatched, markGcPending } from "./refs.js";
+import { renameWithRetry, writeExclusive } from "../infra/fs.js";
+import { deleteRefsBatched, listRefs, markGcPending } from "./refs.js";
 import { isCanonicalUuid } from "./host-identity.js";
 import type { HostIdentity } from "./host-identity.js";
 
 const CHECKPOINT_OWNER_REF_ROOT = "refs/omp-undo-redo/v2";
 const CHECKPOINT_OWNER_LEASE_SCHEMA = 1;
 const MAX_LEASE_BYTES = 64 * 1024;
-const CLEANUP_TIMEOUT_MS = 1_000;
+/** Well above the 1 s git itself waits for `packed-refs.lock`: a git killed
+ *  during that wait leaves behind the `<ref>.lock` files it already took. */
+const CLEANUP_TIMEOUT_MS = 10_000;
+/** The shutdown listing takes no lock and must fit SHUTDOWN_BUDGET_MS. */
+const SHUTDOWN_LIST_TIMEOUT_MS = 1_000;
 const MAX_CONCURRENT_OWNERS = 4;
 const DEFAULT_SHUTDOWN_WAIT_MS = 1_000;
 /** Live owners touch their lease this often; a "remote" lease (unprobeable:
@@ -25,15 +28,14 @@ const REMOTE_LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const CHECKPOINT_ID_PATTERN = /^[0-9a-f]{16}$/;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const RUNTIME_SCOPE_PATTERN = /^[0-9a-f]{64}$/;
 
-export interface ParsedCheckpointRef {
+interface ParsedCheckpointRef {
   ownerId: string;
   checkpointId: string;
   phase: "before" | "after";
 }
 
-export interface CheckpointOwnerLease {
+interface CheckpointOwnerLease {
   schemaVersion: 1;
   ownerId: string;
   hostId: string;
@@ -43,9 +45,9 @@ export interface CheckpointOwnerLease {
   startedAt: string;
 }
 
-export type LeaseClassification = "alive" | "remote" | "stale" | "unknown";
+type LeaseClassification = "alive" | "remote" | "stale" | "unknown";
 
-export interface LivenessOptions {
+interface LivenessOptions {
   currentOwnerId: string;
   currentHostId: string | null;
   currentHostname: string;
@@ -53,7 +55,7 @@ export interface LivenessOptions {
   probePid?: (pid: number) => void;
 }
 
-export interface OwnerRegistryOptions {
+interface OwnerRegistryOptions {
   ownerId?: string;
   hostIdentity?: HostIdentity;
   hostname?: string;
@@ -87,10 +89,6 @@ export function parseCheckpointOwnerRef(ref: string): ParsedCheckpointRef | null
   return { ownerId, checkpointId, phase };
 }
 
-function ownerCheckpointPrefix(ownerId: string): string | null {
-  return isCanonicalUuid(ownerId) ? `${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/` : null;
-}
-
 export function parseCheckpointOwnerLease(
   filename: string,
   contents: string,
@@ -112,8 +110,6 @@ export function parseCheckpointOwnerLease(
   if (
     record.schemaVersion !== CHECKPOINT_OWNER_LEASE_SCHEMA ||
     record.ownerId !== filenameOwner ||
-    typeof record.ownerId !== "string" ||
-    !isCanonicalUuid(record.ownerId) ||
     typeof record.hostId !== "string" ||
     !isCanonicalUuid(record.hostId) ||
     typeof record.hostname !== "string" ||
@@ -123,7 +119,7 @@ export function parseCheckpointOwnerLease(
     !Number.isSafeInteger(record.pid) ||
     record.pid <= 0 ||
     typeof record.runtimeScope !== "string" ||
-    !RUNTIME_SCOPE_PATTERN.test(record.runtimeScope) ||
+    !SHA256_PATTERN.test(record.runtimeScope) ||
     typeof record.startedAt !== "string" ||
     !Number.isFinite(Date.parse(record.startedAt))
   ) {
@@ -200,7 +196,7 @@ async function publishLease(
       ))
     )
       return false;
-    await rename(temporary, finalPath);
+    await renameWithRetry(temporary, finalPath);
     return true;
   } catch {
     return false;
@@ -209,33 +205,25 @@ async function publishLease(
   }
 }
 
+/** Null when git fails or lists anything but `ownerId`'s checkpoint refs. */
 async function enumerateOwnerRefs(
   git: GitRunner,
   repository: GitRepository,
   ownerId: string,
   timeoutMs: number,
-): Promise<{ ok: true; refs: RefSpec[] } | { ok: false }> {
-  const prefix = ownerCheckpointPrefix(ownerId);
-  if (!prefix) return { ok: false };
-  let result: GitCommandResult;
-  try {
-    result = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
-      env: { GIT_DIR: repository.storeDir },
-      timeoutMs,
-    });
-  } catch {
-    return { ok: false };
-  }
-  if (result.error || result.code !== 0) return { ok: false };
-  const refs = parseRefLines(result.stdout);
-  if (!refs) return { ok: false };
+): Promise<RefSpec[] | null> {
+  const refs = await listRefs(git, [`${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/`], {
+    env: { GIT_DIR: repository.storeDir },
+    timeoutMs,
+  });
+  if (!refs) return null;
   for (const { ref, expectedHash } of refs) {
     const parsed = parseCheckpointOwnerRef(ref);
     if (!parsed || parsed.ownerId !== ownerId || !OBJECT_ID_PATTERN.test(expectedHash)) {
-      return { ok: false };
+      return null;
     }
   }
-  return { ok: true, refs };
+  return refs;
 }
 
 async function cleanupStaleOwner(
@@ -245,15 +233,15 @@ async function cleanupStaleOwner(
   timeoutMs: number,
 ): Promise<void> {
   const first = await enumerateOwnerRefs(git, repository, ownerId, timeoutMs);
-  if (!first.ok) return;
-  if (first.refs.length > 0) await markGcPending(repository.storeDir);
-  const deletion = await deleteRefsBatched(git, first.refs, {
+  if (!first) return;
+  if (first.length > 0) await markGcPending(repository.storeDir);
+  const deletion = await deleteRefsBatched(git, first, {
     env: { GIT_DIR: repository.storeDir },
     timeoutMs,
   });
   if (deletion === "timeout") return;
   const second = await enumerateOwnerRefs(git, repository, ownerId, timeoutMs);
-  if (!second.ok || second.refs.length !== 0) return;
+  if (second?.length !== 0) return;
   await rm(leasePath(repository, ownerId), { force: true }).catch(() => undefined);
 }
 
@@ -278,7 +266,7 @@ export class CheckpointOwnerRegistry {
     this.ownerId =
       configuredOwnerId && isCanonicalUuid(configuredOwnerId) ? configuredOwnerId : randomUUID();
     this.hostname = options.hostname ?? systemHostname();
-    this.shutdownWaitMs = Math.max(1, options.shutdownWaitMs ?? DEFAULT_SHUTDOWN_WAIT_MS);
+    this.shutdownWaitMs = options.shutdownWaitMs ?? DEFAULT_SHUTDOWN_WAIT_MS;
     this.now = options.now ?? (() => new Date());
     this.probePid = options.probePid ?? ((pid) => process.kill(pid, 0));
     this.hostIdentityPromise = (
@@ -378,7 +366,7 @@ export class CheckpointOwnerRegistry {
       () => null,
     );
     if (!entries) return;
-    const candidates: Array<{ ownerId: string }> = [];
+    const candidates: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const filePath = join(leaseDirectory(repository), entry.name);
@@ -400,13 +388,12 @@ export class CheckpointOwnerRegistry {
         (classification === "remote" &&
           this.now().getTime() - metadata.mtimeMs >= REMOTE_LEASE_TTL_MS)
       )
-        candidates.push({ ownerId: lease.ownerId });
+        candidates.push(lease.ownerId);
     }
     let next = 0;
     const worker = async () => {
       while (next < candidates.length) {
-        const candidate = candidates[next++];
-        await cleanupStaleOwner(git, repository, candidate.ownerId, CLEANUP_TIMEOUT_MS);
+        await cleanupStaleOwner(git, repository, candidates[next++], CLEANUP_TIMEOUT_MS);
       }
     };
     await Promise.all(
@@ -417,13 +404,15 @@ export class CheckpointOwnerRegistry {
   async shutdown(): Promise<void> {
     clearInterval(this.heartbeat);
     this.heartbeat = undefined;
-    const scans = [...this.scans];
-    if (scans.length > 0) {
-      await Promise.race([Promise.allSettled(scans), sleep(this.shutdownWaitMs)]);
-    }
+    await timedOutAfter(Promise.all(this.scans), this.shutdownWaitMs);
     for (const { repository, git } of this.initialized.values()) {
-      const refs = await enumerateOwnerRefs(git, repository, this.ownerId, CLEANUP_TIMEOUT_MS);
-      if (!refs.ok || refs.refs.length !== 0) continue;
+      const refs = await enumerateOwnerRefs(
+        git,
+        repository,
+        this.ownerId,
+        SHUTDOWN_LIST_TIMEOUT_MS,
+      );
+      if (refs?.length !== 0) continue;
       await rm(leasePath(repository, this.ownerId), { force: true }).catch(() => undefined);
     }
     this.initialized.clear();

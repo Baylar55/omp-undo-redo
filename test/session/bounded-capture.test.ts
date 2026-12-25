@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -14,6 +14,7 @@ import {
   privateRefs,
   rmRetry,
   type TestContext,
+  type TestEntry,
 } from "../helpers/index.js";
 
 const captureFailure = vi.hoisted(() => ({ armed: false }));
@@ -132,23 +133,6 @@ function raceRunnerFactory(delayMs: number): {
 }
 
 describe("bounded capture lifecycle", () => {
-  it("returns from before_agent_start before a slow file capture finishes", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-bounded-"));
-    const { runner, waitForAdds } = slowAddRunnerFactory(500);
-    try {
-      const pi = new FakeExtensionApi();
-      ompUndoRedo(pi as never, { gitRunnerFactory: runner, captureDeadlineMs: 200 });
-      const ctx = context(cwd, "bounded-session");
-      await pi.emit("session_start", ctx);
-      await pi.emit("before_agent_start", ctx);
-      await expect(waitForAdds(1, 200)).rejects.toThrow("timed out");
-    } finally {
-      await waitForAdds(1).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      await rmRetry(cwd);
-    }
-  });
-
   it("finalizes a turn whose before-capture overruns the handler deadline", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-bounded-"));
     const { runner, waitForAdds } = raceRunnerFactory(500);
@@ -374,6 +358,57 @@ describe("bounded capture lifecycle", () => {
     }
   });
 
+  it.each([
+    ["the failed reply", "e1"],
+    // Re-running failed tool calls, OMP first moves the leaf back to them.
+    ["the tool calls it runs again", "a1"],
+  ])("gives a manual /retry from %s a turn of its own", async (_, retryLeaf) => {
+    const cwd = await makeRepository();
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never);
+      const ctx = context(cwd, "manual-retry");
+      ctx.navigateTree = async (targetId) => {
+        ctx.leaf = targetId;
+        return { cancelled: false };
+      };
+      const files = () =>
+        Promise.all(
+          ["tracked.txt", "other.txt"].map((file) =>
+            readFile(join(cwd, file), "utf8").catch(() => null),
+          ),
+        );
+      await pi.emit("session_start", ctx);
+      ctx.leaf = "p1";
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "first\n");
+      ctx.leaf = "e1";
+      await pi.emit("agent_end", ctx);
+      ctx.leaf = retryLeaf;
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "retried\n");
+      // Steered into the retry: no turn of its own.
+      ctx.leaf = "s1";
+      await pi.emit("before_agent_start", ctx);
+      await writeFile(join(cwd, "other.txt"), "steered\n");
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx);
+
+      await pi.runCommand("undo", ctx);
+      expect([ctx.leaf, ...(await files())]).toEqual([retryLeaf, "first\n", null]);
+      await pi.runCommand("undo", ctx);
+      expect([ctx.leaf, ...(await files())]).toEqual(["p1", "base\n", null]);
+      await pi.runCommand("redo", ctx);
+      expect([ctx.leaf, ...(await files())]).toEqual(["e1", "first\n", null]);
+      await pi.runCommand("redo", ctx);
+      expect([ctx.leaf, ...(await files())]).toEqual(["r1", "retried\n", "steered\n"]);
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
   it("ends a turn whose scheduled continuation never started", async () => {
     const cwd = await makeRepository();
     try {
@@ -408,6 +443,59 @@ describe("bounded capture lifecycle", () => {
       await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
       await pi.emit("session_shutdown", ctx);
     } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it("bounds /undo's settle of a held turn by the capture deadline", async () => {
+    const cwd = await makeRepository();
+    const gate = Promise.withResolvers<void>();
+    let parkAdds = false;
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        if (parkAdds && args.includes("add")) await gate.promise;
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      return gated;
+    };
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, {
+        gitRunnerFactory: runner,
+        captureDeadlineMs: 200,
+        // Unbounded, the settle would wait this out and fail the < 5 s check.
+        finalizeDeadlineMs: 6_000,
+      });
+      const ctx = context(cwd, "slow-settle");
+      ctx.navigateTree = async (targetId) => {
+        ctx.leaf = targetId;
+        return { cancelled: false };
+      };
+      await pi.emit("session_start", ctx);
+      ctx.leaf = "p1";
+      await pi.emit("before_agent_start", ctx);
+      // Waits for the before-snapshot, so only the after-snapshot is slow.
+      await pi.emit("tool_call", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "turn 1\n");
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+      parkAdds = true;
+      const started = Date.now();
+      await pi.runCommand("undo", ctx);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(ctx.ui.notifications.at(-1)?.message).toContain("still being finalized");
+      expect(ctx.leaf).toBe("r1");
+      parkAdds = false;
+      gate.resolve();
+      await undoWhenSettled(pi, ctx);
+      expect(ctx.leaf).toBe("p1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      gate.resolve();
       await rmRetry(cwd);
     }
   });
@@ -515,6 +603,545 @@ describe("bounded capture lifecycle", () => {
       ctx.leaf = "turn-2";
       await pi.emit("agent_end", ctx);
       expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it("holds tool calls for the running snapshot when a prompt starts twice at one leaf", async () => {
+    // OMP emits before_agent_start again when the prompt's base system prompt
+    // changed meanwhile; a prompt aborted before its run and resent looks the
+    // same. Unheld, the tools' edits would leak into the snapshot.
+    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-late-"));
+    const { runner, adds } = lateReadRunnerFactory(800);
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, { gitRunnerFactory: runner, captureDeadlineMs: 100 });
+      const ctx = context(cwd, "late-session");
+      await pi.emit("session_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "base\n");
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      expect(adds()).toBe(0);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      ctx.leaf = "turn";
+      await pi.emit("agent_end", ctx);
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      expect(ctx.leaf).toBe("leaf");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it("takes a fresh, warm snapshot when a prompt is sent again after its first one finished", async () => {
+    const cwd = await makeRepository();
+    const { runner, adds, seeds } = lateReadRunnerFactory(0);
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, { gitRunnerFactory: runner });
+      const ctx = context(cwd, "resent-session");
+      await pi.emit("session_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      expect([adds(), seeds()]).toEqual([1, 1]);
+      // Aborted before its run; the user edits a file, then sends it again.
+      await writeFile(join(cwd, "mine.txt"), "user edit\n");
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      // Snapshotted again, but over the first one's index, not from scratch.
+      expect([adds(), seeds()]).toEqual([2, 1]);
+      await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      ctx.leaf = "turn";
+      await pi.emit("agent_end", ctx);
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
+      // Not the turn's edit: undo leaves it.
+      await expect(readFile(join(cwd, "mine.txt"), "utf8")).resolves.toBe("user edit\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  /** A turn whose before_agent_start hangs on the first git command, which
+   *  resolves the repository (no session_start did). The host stops waiting
+   *  for the handler after 30 s and runs the turn anyway. */
+  async function hungStart(sessionId: string) {
+    const cwd = await makeRepository("omp-undo-redo-hung-");
+    const gate = Promise.withResolvers<void>();
+    const parked = Promise.withResolvers<void>();
+    let park = true;
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        if (park) {
+          park = false;
+          parked.resolve();
+          await gate.promise;
+        }
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      return gated;
+    };
+    const pi = new FakeExtensionApi();
+    ompUndoRedo(pi as never, { gitRunnerFactory: runner });
+    const ctx = context(cwd, sessionId);
+    ctx.leaf = "p1";
+    const started = pi.emit("before_agent_start", ctx);
+    await parked.promise;
+    return { cwd, pi, ctx, started, release: gate.resolve };
+  }
+
+  /** A whole turn from leaf p2, then its undo: the hung start left nothing broken. */
+  async function expectNextTurnUndoes(cwd: string, pi: FakeExtensionApi, ctx: TestContext) {
+    ctx.leaf = "p2";
+    const file = join(cwd, "tracked.txt");
+    const before = await readFile(file, "utf8");
+    await pi.emit("before_agent_start", ctx);
+    await pi.emit("agent_start", ctx);
+    await pi.emit("tool_call", ctx);
+    await writeFile(file, "next turn\n");
+    ctx.leaf = "r2";
+    await pi.emit("agent_end", ctx);
+    expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+    expect(ctx.leaf).toBe("p2");
+    await expect(readFile(file, "utf8")).resolves.toBe(before);
+  }
+
+  it.each([
+    ["ends", true],
+    ["edits files", false],
+  ])("records a turn that %s before its snapshot could start without files", async (_, ends) => {
+    const { cwd, pi, ctx, started, release } = await hungStart("hung-turn");
+    try {
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      ctx.leaf = "r1";
+      const ended = ends ? pi.emit("agent_end", ctx) : undefined;
+      release();
+      await started;
+      await (ended ?? pi.emit("agent_end", ctx));
+      await expectNextTurnUndoes(cwd, pi, ctx);
+      // Its own boundary, and no claim that its edit was reverted.
+      expect(await undoWhenSettled(pi, ctx)).toContain("files were not restored");
+      expect(ctx.leaf).toBe("p1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("agent-edit\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      release();
+      await rmRetry(cwd);
+    }
+  });
+
+  /** `/retry` re-running failed tool calls: the host waits for no `agent_start`
+   *  handler, so the first tool call arrives while the turn is still opening. */
+  async function replayedTool(toolCallDeadlineMs: number) {
+    const cwd = await makeRepository("omp-undo-redo-replay-");
+    const gate = Promise.withResolvers<void>();
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        await gate.promise;
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      return gated;
+    };
+    const pi = new FakeExtensionApi();
+    ompUndoRedo(pi as never, { gitRunnerFactory: runner, toolCallDeadlineMs });
+    const ctx = context(cwd, "replayed-tool");
+    ctx.leaf = "a1";
+    const started = pi.emit("agent_start", ctx);
+    const tool = pi.emit("tool_call", ctx);
+    return { cwd, pi, ctx, started, tool, release: gate.resolve };
+  }
+
+  it("holds a retried tool call while the retry's turn is still opening", async () => {
+    const { cwd, pi, ctx, started, tool, release } = await replayedTool(10_000);
+    try {
+      let ran = false;
+      const edit = tool.then(async () => {
+        ran = true;
+        await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      });
+      await sleep(50);
+      expect(ran).toBe(false);
+      release();
+      await Promise.all([started, edit]);
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx);
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      expect(ctx.leaf).toBe("a1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("base\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      release();
+      await rmRetry(cwd);
+    }
+  });
+
+  it("records a retry without files when its tool call outwaits the opening", async () => {
+    const { cwd, pi, ctx, started, tool, release } = await replayedTool(50);
+    try {
+      await tool;
+      await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      release();
+      await started;
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx);
+      expect(await undoWhenSettled(pi, ctx)).toContain("files were not restored");
+      expect(ctx.leaf).toBe("a1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("agent-edit\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      release();
+      await rmRetry(cwd);
+    }
+  });
+
+  it.each([
+    ["the retry's own", "main" as const, "files were not restored", "retried\n"],
+    ["a subagent's", "sub" as const, "file snapshot restored", null],
+  ])("handles %s tool call before the retry's agent_start", async (_, kind, message, left) => {
+    const cwd = await makeRepository();
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never);
+      const ctx = context(cwd, `early-tool-${kind}`);
+      await pi.emit("session_start", ctx);
+      ctx.leaf = "p1";
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      ctx.leaf = "e1";
+      await pi.emit("agent_end", ctx);
+      // The host held agent_start back behind a running handler, not the tool.
+      await pi.emit("tool_call", Object.assign({}, ctx, { agent: { kind } }));
+      await writeFile(join(cwd, "tracked.txt"), "early\n");
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "other.txt"), "retried\n");
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx);
+      // The early edit is in the before-snapshot: never claimed as restored.
+      expect(await undoWhenSettled(pi, ctx)).toContain(message);
+      expect(ctx.leaf).toBe("e1");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("early\n");
+      expect(await readFile(join(cwd, "other.txt"), "utf8").catch(() => null)).toBe(left);
+      // The next turn is not affected.
+      await expectNextTurnUndoes(cwd, pi, ctx);
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  /** Two recorded turns (tracked.txt: base, one, two) and a runner that, once
+   *  `park` ran, holds the next `git apply` that writes until `release`. */
+  async function parkedRestore(deadlines: OmpUndoRedoDependencies) {
+    const cwd = await makeRepository("omp-undo-redo-restore-");
+    const gate = Promise.withResolvers<void>();
+    const writing = Promise.withResolvers<void>();
+    let armed = false;
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        if (armed && args.includes("apply") && !args.includes("--check")) {
+          writing.resolve();
+          await gate.promise;
+        }
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      if (env) gated.env = env;
+      return gated;
+    };
+    const pi = new FakeExtensionApi();
+    ompUndoRedo(pi as never, { gitRunnerFactory: runner, ...deadlines });
+    const ctx = context(cwd, "parked-restore");
+    ctx.navigateTree = async (targetId) => {
+      ctx.leaf = targetId;
+      return { cancelled: false };
+    };
+    await pi.emit("session_start", ctx);
+    for (const [turn, content] of ["one\n", "two\n"].entries()) {
+      ctx.leaf = `p${turn + 1}`;
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "tracked.txt"), content);
+      ctx.leaf = `r${turn + 1}`;
+      await pi.emit("agent_end", ctx);
+    }
+    const files = () =>
+      Promise.all(
+        ["tracked.txt", "other.txt"].map((file) =>
+          readFile(join(cwd, file), "utf8").catch(() => null),
+        ),
+      );
+    const park = () => {
+      armed = true;
+    };
+    return { cwd, pi, ctx, files, park, writing: writing.promise, release: gate.resolve };
+  }
+
+  it.each<
+    [
+      string,
+      {
+        command: "undo" | "redo";
+        prompt?: false;
+        refused?: true;
+        restored: string;
+        before: string;
+        leaves?: [string, string];
+      },
+    ]
+  >([
+    [
+      "a prompt sent during /undo",
+      { command: "undo", restored: "one\n", before: "base\n", leaves: ["p2", "p1"] },
+    ],
+    [
+      "a prompt sent during /redo",
+      { command: "redo", restored: "two\n", before: "one\n", leaves: ["r2", "p2"] },
+    ],
+    // Pi moves no session with a prompt in flight: the undo puts its files back.
+    [
+      "a prompt that makes the host refuse the /undo",
+      { command: "undo", refused: true, restored: "two\n", before: "one\n", leaves: ["r2", "p2"] },
+    ],
+    [
+      "a retry during /undo",
+      { command: "undo", prompt: false, restored: "one\n", before: "base\n" },
+    ],
+  ])(
+    "starts %s from what the command leaves behind",
+    async (_, { command, prompt = true, refused, restored, before, leaves }) => {
+      const { cwd, pi, ctx, files, park, writing, release } = await parkedRestore({
+        captureDeadlineMs: 100,
+      });
+      try {
+        if (command === "redo") await undoWhenSettled(pi, ctx);
+        // OMP delivers a navigation's events only after a running `agent_start`
+        // handler: one waiting for the undo in turn would block both.
+        let agentStarted: Promise<void> | undefined;
+        ctx.navigateTree = async (targetId) => {
+          await agentStarted;
+          if (refused) throw new Error("Wait for the current response to finish");
+          ctx.leaf = targetId;
+          return { cancelled: false };
+        };
+        park();
+        const running = pi.runCommand(command, ctx);
+        await writing;
+        let edited = false;
+        const turn = (async () => {
+          if (prompt) await pi.emit("before_agent_start", ctx);
+          agentStarted = pi.emit("agent_start", ctx);
+          await pi.emit("tool_call", ctx);
+          edited = true;
+          await writeFile(join(cwd, "other.txt"), "three\n");
+        })();
+        await sleep(1_000);
+        expect(edited).toBe(false);
+        release();
+        await Promise.all([running, turn]);
+        expect(await files()).toEqual([restored, "three\n"]);
+        ctx.leaf = "r3";
+        await pi.emit("agent_end", ctx);
+
+        expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+        expect(await files()).toEqual([restored, null]);
+        if (leaves) expect(ctx.leaf).toBe(leaves[0]);
+        expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+        expect(await files()).toEqual([before, null]);
+        if (leaves) expect(ctx.leaf).toBe(leaves[1]);
+        await pi.emit("session_shutdown", ctx);
+      } finally {
+        release();
+        await rmRetry(cwd);
+      }
+    },
+  );
+
+  it("starts a prompt where a second undo, asked for while it waited, lands", async () => {
+    // Pi 0.73 reports idle while a prompt waits in `before_agent_start`.
+    const { cwd, pi, ctx, files, park, writing, release } = await parkedRestore({});
+    try {
+      park();
+      const first = pi.runCommand("undo", ctx);
+      await writing;
+      const started = pi.emit("before_agent_start", ctx);
+      const second = pi.runCommand("undo", ctx);
+      await sleep(200);
+      release();
+      await Promise.all([first, second, started]);
+      expect(await files()).toEqual(["base\n", null]);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "other.txt"), "three\n");
+      ctx.leaf = "r3";
+      await pi.emit("agent_end", ctx);
+
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      expect(await files()).toEqual(["base\n", null]);
+      expect(ctx.leaf).toBe("p1");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      release();
+      await rmRetry(cwd);
+    }
+  });
+
+  it("records a turn without files when it outwaits the running undo", async () => {
+    const { cwd, pi, ctx, files, park, writing, release } = await parkedRestore({
+      toolCallDeadlineMs: 100,
+    });
+    try {
+      park();
+      const undo = pi.runCommand("undo", ctx);
+      await writing;
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "other.txt"), "three\n");
+      release();
+      await undo;
+      ctx.leaf = "r3";
+      await pi.emit("agent_end", ctx);
+
+      expect(await undoWhenSettled(pi, ctx)).toContain("files were not restored");
+      expect(await files()).toEqual(["one\n", "three\n"]);
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      expect(await files()).toEqual(["base\n", "three\n"]);
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      release();
+      await rmRetry(cwd);
+    }
+  });
+
+  it("records a turn once when its hung start also rebuilds the history", async () => {
+    // The repository, unresolvable until now, resolves only after the host
+    // moved on: the history rebuilt from the branch must stop where the turn
+    // started, or it already holds the turn its agent_end records.
+    const root = await makeRepository("omp-undo-redo-hung-");
+    // Not the worktree root, where discovery falls back to reading `.git`.
+    const cwd = join(root, "sub");
+    await mkdir(cwd);
+    const gate = Promise.withResolvers<void>();
+    const parked = Promise.withResolvers<void>();
+    let resolvable = false;
+    const runner: NonNullable<OmpUndoRedoDependencies["gitRunnerFactory"]> = (workCwd, env) => {
+      const inner = env ? createGitRunner(workCwd, { env }) : createGitRunner(workCwd);
+      const gated: GitRunner = async (args, options) => {
+        if (args[0] !== "rev-parse") return inner(args, options);
+        if (!resolvable) return { stdout: "", stderr: "fatal: dubious ownership", code: 128 };
+        parked.resolve();
+        await gate.promise;
+        return inner(args, options);
+      };
+      gated.cwd = workCwd;
+      return gated;
+    };
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, { gitRunnerFactory: runner });
+      const ctx = context(cwd, "hung-rebuild");
+      const entries: TestEntry[] = ["p1", "r1", "p2", "r2"].map((id, index, ids) => ({
+        id,
+        parentId: ids[index - 1] ?? null,
+        type: "message",
+        message: { role: id.startsWith("p") ? "user" : "assistant" },
+      }));
+      ctx.sessionManager.getBranch = (fromId = ctx.leaf) =>
+        entries.slice(0, entries.findIndex((entry) => entry.id === fromId) + 1);
+      ctx.sessionManager.getEntry = (id) => entries.find((entry) => entry.id === id);
+      const undone: string[] = [];
+      ctx.navigateTree = async (targetId) => {
+        ctx.leaf = targetId;
+        undone.push(targetId);
+        return { cancelled: false };
+      };
+      ctx.leaf = "p1";
+      await pi.emit("session_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx);
+
+      resolvable = true;
+      ctx.leaf = "p2";
+      const started = pi.emit("before_agent_start", ctx);
+      await parked.promise;
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      ctx.leaf = "r2";
+      gate.resolve();
+      await started;
+      await pi.emit("agent_end", ctx);
+      for (let undos = 0; undos < 3; undos += 1) await pi.runCommand("undo", ctx);
+      expect(undone).toEqual(["p2", "p1"]);
+      expect(ctx.ui.notifications.at(-1)?.message).toContain("Nothing to undo");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      gate.resolve();
+      await rmRetry(root);
+    }
+  });
+
+  it("captures nothing for a hung start the session was restarted or shut down under", async () => {
+    for (const event of ["session_start", "session_shutdown"] as const) {
+      const { cwd, pi, ctx, started, release } = await hungStart(`hung-${event}`);
+      try {
+        const dropped = pi.emit(event, ctx);
+        release();
+        await Promise.all([dropped, started]);
+        expect(await privateRefs(cwd)).toEqual([]);
+        if (event === "session_start") {
+          await expectNextTurnUndoes(cwd, pi, ctx);
+          await pi.emit("session_shutdown", ctx);
+        }
+      } finally {
+        release();
+        await rmRetry(cwd);
+      }
+    }
+  });
+
+  it("records a held turn once when several events and an undo end it together", async () => {
+    const cwd = await makeRepository();
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never);
+      const ctx = context(cwd, "ended-together");
+      ctx.navigateTree = async (targetId) => {
+        ctx.leaf = targetId;
+        return { cancelled: false };
+      };
+      await pi.emit("session_start", ctx);
+      ctx.leaf = "p1";
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "one\n");
+      ctx.leaf = "r1";
+      await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+      await Promise.all([
+        pi.emit("agent_settled", ctx),
+        pi.emit("session_before_tree", ctx),
+        undoWhenSettled(pi, ctx),
+      ]);
+      expect(ctx.ui.notifications.at(-1)?.message).toContain("file snapshot restored");
+      expect(ctx.leaf).toBe("p1");
+      await pi.runCommand("undo", ctx);
+      expect(ctx.ui.notifications.at(-1)?.message).toContain("Nothing to undo");
+      await pi.emit("session_shutdown", ctx);
     } finally {
       await rmRetry(cwd);
     }

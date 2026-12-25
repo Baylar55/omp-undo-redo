@@ -2,15 +2,14 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-
 import { randomUUID } from "node:crypto";
 import type { SessionNavigation } from "../session/navigation.js";
 import type { SessionRegistry } from "../session/registry.js";
+import { UNAVAILABLE_TEXTS, manualRestoreMessage } from "../shared-texts.js";
 import type { ActionId, CommandNavigationResult, NavigationResult } from "../types.js";
 import {
   VERBS,
   commandBlockedMessage,
   gitFailedMessage,
-  manualRestoreMessage,
   notRestoredMessage,
   restoredFilesMessage,
-  unavailableMessage,
 } from "./messages.js";
 
 export async function runNavigation(
@@ -29,7 +28,7 @@ export async function runNavigation(
     case "moved": {
       if (outcome.files === "unavailable") {
         ctx.ui.notify(
-          `${verbs.movedUnavailablePrefix}${unavailableMessage(outcome.reason)}`,
+          `${verbs.movedUnavailablePrefix}${UNAVAILABLE_TEXTS[outcome.reason].result}`,
           "info",
         );
       } else if (outcome.files === "partial") {
@@ -59,7 +58,7 @@ export async function runNavigation(
       break;
     default: {
       // Compile error when NavigationResult gains a status.
-      const _exhaustive: never = outcome;
+      outcome satisfies never;
       ctx.ui.notify(verbs.unexpected, "error");
       break;
     }

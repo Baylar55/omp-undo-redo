@@ -2,24 +2,16 @@
 // from the extracted tarball, so a "files", "main", "exports" or extensions
 // regression fails here instead of being published. Run after `npm run build`.
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { gunzipSync } from "node:zlib";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 // Listed here, not read from package.json "files", so dropping one from "files" fails.
 // A new shipped top-level file goes in ROOT_FILES, a new shipped directory in TREE_DIRS.
-const ROOT_FILES = [
-  "package.json",
-  "index.js",
-  "README.md",
-  "LICENSE",
-  "CHANGELOG.md",
-  "SECURITY.md",
-];
+const ROOT_FILES = ["package.json", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md"];
 const TREE_DIRS = ["dist", "docs"];
 // Names npm always strips (checked against `npm pack --dry-run`, npm 11); not expected.
 const NPM_STRIPPED =
@@ -41,34 +33,15 @@ async function walk(dir, rel) {
   return out;
 }
 
-// Minimal ustar reader: regular files only, plus pax `path=` overrides for long names.
-function untar(buf) {
-  const files = new Map();
-  let paxPath;
-  for (let off = 0; off + 512 <= buf.length;) {
-    const header = buf.subarray(off, off + 512);
-    if (header.every((b) => b === 0)) break;
-    const field = (start, len) => {
-      const raw = header.subarray(start, start + len);
-      const end = raw.indexOf(0);
-      return raw.toString("utf8", 0, end === -1 ? len : end);
-    };
-    const size = parseInt(field(124, 12).trim() || "0", 8);
-    const type = field(156, 1);
-    const body = buf.subarray(off + 512, off + 512 + size);
-    off += 512 + Math.ceil(size / 512) * 512;
-    if (type === "x") {
-      paxPath = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString("utf8"))?.[1];
-      continue;
-    }
-    if (type === "g") continue;
-    const prefix = field(345, 155);
-    const name = paxPath ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
-    paxPath = undefined;
-    if (type === "0" || type === "") files.set(name, body);
-    else throw new Error(`Unexpected tar entry type '${type}' for ${name}.`);
+// Runs in the archive's folder: GNU tar reads the colon of `C:\...` as a remote host.
+function tar(flags, dir, filename) {
+  const result = spawnSync("tar", [flags, filename], { cwd: dir, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(
+      `tar ${flags} failed (${result.error?.message ?? `exit ${result.status}`}):\n${result.stderr}`,
+    );
   }
-  return files;
+  return result.stdout;
 }
 
 function smokeEntry(label, factory) {
@@ -108,29 +81,24 @@ try {
     );
   }
   const [{ filename }] = JSON.parse(pack.stdout);
-  const entries = untar(gunzipSync(await readFile(join(tmp, filename))));
-
-  const packed = new Map();
-  for (const [name, body] of entries) {
+  const packed = new Set();
+  for (const name of tar("-tzf", tmp, filename).trimEnd().split(/\r?\n/)) {
     if (!name.startsWith("package/")) throw new Error(`Tarball entry outside package/: ${name}`);
-    packed.set(name.slice("package/".length), body);
+    packed.add(name.slice("package/".length));
   }
   const missing = [...expected].filter((file) => !packed.has(file));
-  const unexpected = [...packed.keys()].filter((file) => !expected.has(file));
+  const unexpected = [...packed].filter((file) => !expected.has(file));
   if (missing.length > 0 || unexpected.length > 0) {
     throw new Error(
       `Packed file set is wrong.\nMissing: ${missing.join(", ") || "none"}\nUnexpected: ${unexpected.join(", ") || "none"}`,
     );
   }
 
-  // Every name is in `expected` (built from our own tree), so these writes stay under pkgDir.
+  // Every name is in `expected` (built from our own tree), so extraction stays under pkgDir.
   const pkgDir = join(tmp, "package");
-  for (const [file, body] of packed) {
-    await mkdir(dirname(join(pkgDir, file)), { recursive: true });
-    await writeFile(join(pkgDir, file), body);
-  }
+  tar("-xzf", tmp, filename);
 
-  const pkg = JSON.parse(packed.get("package.json").toString("utf8"));
+  const pkg = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8"));
   for (const key of ["omp", "pi"]) {
     if (!Array.isArray(pkg[key]?.extensions) || pkg[key].extensions.length === 0) {
       throw new Error(`package.json ${key}.extensions must list at least one entry.`);
@@ -151,7 +119,7 @@ try {
     if (!packed.has(value.replace(/^\.\//, "")))
       throw new Error(`package.json ${field} (${value}) is not packed.`);
   }
-  const entryPaths = new Set(["./index.js", ...entryFields.map(([, value]) => value)]);
+  const entryPaths = new Set(entryFields.map(([, value]) => value));
   for (const entry of entryPaths) {
     const mod = await import(pathToFileURL(join(pkgDir, entry)).href);
     smokeEntry(`Packed entry ${entry}`, mod.default);

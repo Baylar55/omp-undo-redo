@@ -1,8 +1,17 @@
-import "./compat.js";
-import { rename, rm, writeFile, mkdir, open } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
+import { rename, rm, stat, writeFile, mkdir, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import { withRetry } from "./async.js";
+import type { RetrySchedule } from "./async.js";
+
+/** Whether `path` can be stat'ed: false for a missing one and for any error
+ *  that hides it. */
+export function pathExists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
 
 /** Write so readers never observe a partial file: write `temporary`, then
  *  rename it over `path`. Throws on failure; the temp never leaks. */
@@ -51,32 +60,23 @@ export async function writeExclusive(path: string, contents: string): Promise<bo
  *  open for a moment. */
 export const RETRY_DELAY_MS = 200;
 
-export async function removeDirWithRetry(path: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      await rm(path, { recursive: true, force: true });
-      return true;
-    } catch {
-      if (attempt === 4) return false;
-      await sleep(RETRY_DELAY_MS);
-    }
-  }
-  return false;
+/** For an operation Windows refuses while another handle is open (`heldOpen`). */
+export const HELD_OPEN_RETRY: RetrySchedule = { retries: 4, delayMs: () => RETRY_DELAY_MS };
+
+export function heldOpen(error: NodeJS.ErrnoException): boolean {
+  return error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY";
+}
+
+/** Best-effort recursive remove. Not `rm`'s `maxRetries`: Bun, which runs OMP
+ *  extensions, ignores it and fails on the first EBUSY/EPERM. */
+export async function removeDirWithRetry(path: string): Promise<void> {
+  await withRetry(() => rm(path, { recursive: true, force: true }), HELD_OPEN_RETRY).catch(
+    () => undefined,
+  );
 }
 
 /** Rename, retried while Windows refuses it because another handle (an
  *  antivirus scan, a reader) is open on `from`, on `to`, or inside them. */
 export async function renameWithRetry(from: string, to: string): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rename(from, to);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (attempt === 4 || !(code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-        throw error;
-      }
-      await sleep(RETRY_DELAY_MS);
-    }
-  }
+  await withRetry(() => rename(from, to), HELD_OPEN_RETRY, heldOpen);
 }

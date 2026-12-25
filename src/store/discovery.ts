@@ -3,7 +3,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { DiscoveredRepository, GitRunner } from "../types.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 
-export async function canonicalPath(value: string, base: string): Promise<string> {
+async function canonicalPath(value: string, base: string): Promise<string> {
   const absolute = isAbsolute(value) ? value : resolve(base, value);
   try {
     return await realpath(absolute);
@@ -12,7 +12,7 @@ export async function canonicalPath(value: string, base: string): Promise<string
   }
 }
 
-export type RepositoryResolution =
+type RepositoryResolution =
   | { repository: DiscoveredRepository }
   | { reason: "git_unavailable" | "not_repository" | "repository_unresolvable" };
 

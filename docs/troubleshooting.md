@@ -6,7 +6,9 @@ What to do when undo/redo leaves something unexpected behind. What the extension
 
 An `/undo` or `/redo` cut short by a killed process or a crash is settled the next time the session loads. Before restoring files, each one records what it is doing next to the session's history. If the files were fully restored, the undo/redo cursor moves to match them and a notice says so. If the restore never started, nothing changes. Loading only checks the files; it never writes them.
 
-When an interrupted `/undo` or `/redo` left files partly restored, its warning names the snapshot store and two snapshot hashes: the one marked "before the /undo" (or "/redo") is where undo history still points, the other is the command's result. So does the message of an `/undo` or `/redo` whose file writes did not finish and left the worktree changed, or whose session navigation was cancelled and putting the files back then failed. Put the files back at the "before" snapshot, then run the command again if you still want it (after a cancelled navigation you may not). The commands below write only the files that differ between the two snapshots (overwriting any edit you made to them since the interruption) and never touch your Git index, `HEAD`, or any other file; a directory emptied this way is left in place.
+When an interrupted `/undo` or `/redo` left files partly restored, its warning names the snapshot store and two snapshot hashes: the one marked "before the /undo" (or "/redo") is where undo history still points, the other is the command's result. So does the message of an `/undo` or `/redo` whose file writes did not finish and left the worktree changed, or whose session navigation was cancelled and putting the files back then failed. Put the files back at the "before" snapshot, then run the command again if you still want it (after a cancelled navigation you may not). The commands below write only the files that differ between the two snapshots (overwriting any edit of your own in them) and never touch your Git index, `HEAD`, or any other file; a directory emptied this way is left in place.
+
+If you had edited some of those files after the snapshot, the message of an `/undo` or `/redo` that did not finish also names a folder with copies of them, taken just before it wrote anything. After running the commands, take your edits from there, then delete the folder: nothing else deletes an `omp-undo-redo-edits-*` folder. If the message names `omp-undo-redo-patch-*/edits` instead (the copies could not be moved), or a killed process left one in the OS temp directory without a message, take them soon: an OMP or Pi start deletes it once it is older than 24 hours.
 
 Close every OMP and Pi process using the workspace, then run this from the workspace root after filling in the three placeholders. In bash, zsh or Git Bash:
 
@@ -103,6 +105,42 @@ A `runtime/<pid>/` whose `runtime.json` comes from another runtime scope (anothe
 
 `<storeRoot>/repos` is created owner-only (`0700`) and Private-Git stores set `core.sharedRepository=0600` (Git-mode snapshot objects take your repository's modes instead; see SECURITY.md), but private repositories created by an earlier version keep their original object modes. If the store was ever created with a permissive umask, close every OMP and Pi process, then delete `<storeRoot>/repos`. That deletes all undo file history; the store is recreated owner-only on next use.
 
+## Deleting snapshots old versions left in a repository
+
+Versions 1.6.4 and earlier kept a Git repository's snapshots in the repository itself: refs under `refs/omp-undo-redo/`, files under `.git/omp-undo-redo/`. 1.6.5 to 1.8.x moved them into the snapshot store at the next session start there; later versions leave them. Nothing expires them, their undo history is not loaded, and `git push --mirror`, `git clone --mirror` and `git bundle create --all` still export the refs, untracked files such as `.env.local` included.
+
+To move them, start one session with 1.8.1 in each such repository before upgrading; if you already upgraded, reinstall 1.8.1 for that session. To delete them instead, close every OMP and Pi process using the repository, then run this from its top folder. In bash, zsh or Git Bash:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/omp-undo-redo/ | git update-ref --stdin
+rm -rf "$(git rev-parse --git-common-dir)/omp-undo-redo"
+```
+
+In PowerShell:
+
+```powershell
+git for-each-ref --format='%(refname)' refs/omp-undo-redo/ | ForEach-Object { git update-ref -d $_ }
+Remove-Item -Recurse -Force (Join-Path (git rev-parse --git-common-dir) omp-undo-redo) -ErrorAction SilentlyContinue
+```
+
+With the refs gone nothing exports the snapshots, but their content stays in `.git/objects` until `git gc` prunes it. `git gc --prune=now` removes it at once; run it only while no other Git command is using the repository.
+
+## Deleting the old blob store
+
+Versions before 1.6 kept their blob store, which holds plaintext copies of workspace files, directly in the store root. 1.6.x deleted it once untouched for 7 days; 1.7.0 and later leave it, so it remains after an upgrade straight from 1.5.x or earlier. Nothing in 1.6 or later reads it.
+
+Close every 1.5.x OMP process first (deleting a live store loses its undo history), then delete these entries of the store root: `blobs`, `trees`, `refs`, `locks`, `leases`, `journals`, `history`, `git-indexes`. Keep `repos/`, `runtime/` and `debug.log`, which are current data. The store root is `~/.omp/omp-undo-redo` unless `OMP_UNDO_REDO_STORE_DIR` (or `OMP_UNDO_REDO_BLOB_DIR`) sets it, or `OMP_UNDO_REDO_RUNTIME_DIR` does without a store variable; the commands below use the default. In bash, zsh or Git Bash:
+
+```sh
+cd ~/.omp/omp-undo-redo && rm -rf blobs trees refs locks leases journals history git-indexes
+```
+
+In PowerShell:
+
+```powershell
+'blobs','trees','refs','locks','leases','journals','history','git-indexes' | ForEach-Object { Remove-Item -Recurse -Force (Join-Path "$HOME\.omp\omp-undo-redo" $_) -ErrorAction SilentlyContinue }
+```
+
 ## Collecting a debug trace
 
-Set `OMP_UNDO_REDO_DEBUG=1` before starting the agent to append every git command the extension runs (working directory, arguments, the environment overrides it sets, exit code, duration, and up to 8 KiB of stderr) as one JSON line to `<storeRoot>/debug.log`, along with the error of a turn whose recording failed. Lines are written synchronously, so a crash keeps the last ones. Stdin and stdout are never logged, so no file contents, but the working directory, the store paths, arguments and stderr name your folders, files and commit hashes: review the log before attaching it to an issue. The log is not rotated: turn it off once you have the trace.
+Set `OMP_UNDO_REDO_DEBUG=1` before starting the agent to append every git command the extension runs (working directory, arguments, the environment overrides it sets, exit code, duration, and up to 8 KiB of stderr) as one JSON line to `<storeRoot>/debug.log`, along with the error behind a snapshot, restore, store setup, history load or save, or turn recording that failed. Lines are written synchronously, so a crash keeps the last ones. Stdin and stdout are never logged, so no file contents, but the working directory, the store paths, arguments and stderr name your folders, files and commit hashes: review the log before attaching it to an issue. The log is not rotated: turn it off once you have the trace.

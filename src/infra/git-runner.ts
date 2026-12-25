@@ -1,9 +1,8 @@
-import "./compat.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { GitRunner } from "../types.js";
+import type { GitCommandResult, GitRunner, GitRunOptions } from "../types.js";
 import { debugLog } from "./debug-log.js";
 
 const TERMINATION_GRACE_MS = 250;
@@ -39,14 +38,7 @@ async function findGitOnPath(env: NodeJS.ProcessEnv): Promise<string | null> {
  *  when the child is genuinely wedged, never on a merely slow workspace. */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 
-type ChildResult = {
-  stdout: string;
-  stderr: string;
-  code: number;
-  error?: "unavailable" | "timeout";
-};
-
-export interface GitRunnerDependencies {
+interface GitRunnerDependencies {
   /** Fixed env merged after `process.env` (minus `STRIPPED_ENV`) and before per-invocation
    *  `options.env`, so it overrides the process environment. Used for private
    *  per-workspace repositories where GIT_DIR must be present on every command;
@@ -79,7 +71,9 @@ let directGit: Promise<DirectGit | null> | undefined;
  *  its own magic (`:(top)`, `--literal-pathspecs`), which they would rewrite
  *  or reject. Plus the commit identity and dates: they would override the
  *  `-c user.*` identity snapshot commits pass (`tree.ts` `GIT_AUTHOR`), and an
- *  empty name or invalid date fails `commit-tree`. */
+ *  empty name or invalid date fails `commit-tree`. Plus `GIT_DIFF_OPTS`: it
+ *  overrides the `-U3` of the restore patch, and `git apply` refuses hunks
+ *  without context. */
 const STRIPPED_ENV: Record<string, true> = {
   GIT_ALTERNATE_OBJECT_DIRECTORIES: true,
   GIT_CONFIG: true,
@@ -104,6 +98,7 @@ const STRIPPED_ENV: Record<string, true> = {
   GIT_COMMITTER_NAME: true,
   GIT_COMMITTER_EMAIL: true,
   GIT_COMMITTER_DATE: true,
+  GIT_DIFF_OPTS: true,
 };
 
 /** On Windows `git` on PATH is usually a launcher that starts the real
@@ -171,8 +166,8 @@ async function runGit(
   options: Parameters<GitRunner>[1],
   dependencies: GitRunnerDependencies,
   direct: DirectGit | null,
-): Promise<ChildResult> {
-  const { promise, resolve } = Promise.withResolvers<ChildResult>();
+): Promise<GitCommandResult> {
+  const { promise, resolve } = Promise.withResolvers<GitCommandResult>();
   // Windows env names are case-insensitive.
   const inherited = Object.entries(process.env).filter(
     ([key]) => !Object.hasOwn(STRIPPED_ENV, process.platform === "win32" ? key.toUpperCase() : key),
@@ -201,15 +196,17 @@ async function runGit(
       cwd,
       env,
       windowsHide: true,
+      // POSIX: lead a new process group for `signalChild`. On Windows
+      // `detached` would mean a new console instead.
+      detached: process.platform !== "win32",
     });
   } catch (error) {
-    resolve({
+    return {
       stdout: "",
       stderr: error instanceof Error ? error.message : "",
       code: 1,
       error: "unavailable",
-    });
-    return promise;
+    };
   }
 
   let stdout = "";
@@ -221,16 +218,11 @@ async function runGit(
   let deadlineTimer: NodeJS.Timeout | undefined;
   let graceTimer: NodeJS.Timeout | undefined;
 
-  const clearTimers = () => {
-    if (deadlineTimer) clearTimeout(deadlineTimer);
-    if (graceTimer) clearTimeout(graceTimer);
-    deadlineTimer = undefined;
-    graceTimer = undefined;
-  };
-  const settle = (result: ChildResult) => {
+  const settle = (result: GitCommandResult) => {
     if (settled) return;
     settled = true;
-    clearTimers();
+    clearTimeout(deadlineTimer);
+    clearTimeout(graceTimer);
     resolve(timedOut ? { ...result, error: "timeout" } : result);
   };
   /** Destroying the pipes lets Node emit `close` even when a descendant that
@@ -240,25 +232,42 @@ async function runGit(
     child.stdout.destroy();
     child.stderr.destroy();
   };
+  /** POSIX: signals the child's whole process group (`detached`), which
+   *  `kill()` alone would leave running: gc's repack keeps writing the store
+   *  after gc released `gc.pid`, so the next gc would repack alongside it.
+   *  The group outlives its leader, so this still reaches descendants once
+   *  git itself has exited. */
+  const signalChild = (signal: NodeJS.Signals) => {
+    if (process.platform === "win32" || child.pid === undefined) {
+      child.kill(signal);
+      return;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The group is gone (a no-op below), git never led one, or EPERM.
+      child.kill(signal);
+    }
+  };
   const terminate = () => {
     if (settled) return;
     timedOut = true;
     // Kill the tree: the child may be the launcher (Git\cmd\git.exe), which
     // starts the real git.exe with inherited pipes, and git itself may run
-    // hooks or alias shells; `kill()` would end only the direct child. /T
-    // must walk the tree while that child is alive.
+    // hooks, alias shells or gc's repack; `kill()` would end only the direct
+    // child. /T must walk the tree while that child is alive.
     if (process.platform === "win32" && child.pid !== undefined && !exited) {
       spawn(TASKKILL, ["/PID", String(child.pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       }).once("error", () => {});
     } else {
-      child.kill();
+      signalChild("SIGTERM");
     }
     graceTimer = setTimeout(() => {
       if (settled) return;
       forced = true;
-      child.kill("SIGKILL");
+      signalChild("SIGKILL");
       if (exited) releaseStdio();
     }, dependencies.terminationGraceMs ?? TERMINATION_GRACE_MS);
   };
@@ -278,7 +287,7 @@ async function runGit(
       stdout,
       stderr: `${stderr}${error.message}`,
       code: 1,
-      error: timedOut ? "timeout" : "unavailable",
+      error: "unavailable",
     });
   });
   child.once("exit", () => {
@@ -286,7 +295,15 @@ async function runGit(
     if (forced) releaseStdio();
   });
   child.once("close", (code: number | null) => {
-    settle({ stdout, stderr, code: typeof code === "number" ? code : 1 });
+    // null: a signal ended the child, so its output is partial and the stand-in
+    // 1 must not read as "differences". shortcut: a Windows TerminateProcess
+    // from outside (Task Manager, `taskkill /F`) exits with a plain 1 and
+    // stays indistinguishable.
+    settle(
+      typeof code === "number"
+        ? { stdout, stderr, code }
+        : { stdout, stderr, code: 1, error: "killed" },
+    );
   });
   child.stdin.on("error", () => {});
   if (options?.input) options.input.pipe(child.stdin);
@@ -336,8 +353,6 @@ export function createGitRunner(cwd: string, dependencies: GitRunnerDependencies
   return runner;
 }
 
-type GitCommandResult = Awaited<ReturnType<GitRunner>>;
-
 /** Every command on a temporary index (`GIT_INDEX_FILE` in its env) runs with
  *  `core.splitIndex=false`: a repository that enables it would otherwise have
  *  git write the shared part of each temp index into the repository's git dir. */
@@ -354,6 +369,30 @@ export async function invoke(
   } catch {
     return { stdout: "", stderr: "", code: 1, error: "unavailable" };
   }
+}
+
+/** `invoke` for a listing that grows with the repository: streamed, never held
+ *  whole. `visit` gets its records, each ended by `separator` in the output, as
+ *  they complete; some can be empty. */
+export async function invokeRecords(
+  git: GitRunner,
+  args: string[],
+  options: GitRunOptions,
+  separator: string,
+  visit: (records: string[]) => void,
+): Promise<GitCommandResult> {
+  let partial = "";
+  // A chunk may end mid-record.
+  const feed = (chunk: string) => {
+    const records = (partial + chunk).split(separator);
+    partial = records.pop()!;
+    visit(records);
+  };
+  const listed = await invoke(git, args, { ...options, onStdout: feed });
+  // A runner that ignores `onStdout` buffers instead; the separator flushes
+  // the last record.
+  feed(`${listed.stdout}${separator}`);
+  return listed;
 }
 
 export async function run(

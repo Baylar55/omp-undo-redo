@@ -1,13 +1,15 @@
-import { readdir, stat } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AnyContext } from "../host-contract.js";
 import { expireGitSessionHistories } from "../history/retention.js";
 import { track } from "../infra/async.js";
+import { pathExists } from "../infra/fs.js";
 import { canonicalCwd, checkpointNamespace, storeRootDirectory } from "../infra/paths.js";
 import { evictStalePrivateRepos, storeSource } from "../store/maintenance/eviction.js";
-import { removeStalePackedRefsLock, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
+import { removeStaleGitLocks, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
 import { sweepOrphanTempIndexes } from "../store/maintenance/temp-sweep.js";
+import { markGcPending } from "../store/refs.js";
 import type { GitRepository, GitRunner } from "../types.js";
 import type { ExtensionServices } from "./services.js";
 
@@ -41,12 +43,19 @@ export function isMainSession(services: ExtensionServices, ctx: AnyContext): boo
   return true;
 }
 
+/** Every session's finalizes still running. They never reject. */
+export function pendingFinalizes(services: ExtensionServices): Promise<void>[] {
+  return [...services.sessions.values()].flatMap((s) =>
+    s.finalize === undefined ? [] : [s.finalize],
+  );
+}
+
 /** Work touching snapshot stores is in flight: eviction defers to it. */
 function storeWorkInFlight(services: ExtensionServices): boolean {
-  const sessions = [...services.sessions.values()];
   return (
-    sessions.some((s) => s.capture !== undefined) ||
-    sessions.some((s) => s.finalize !== undefined) ||
+    [...services.sessions.values()].some(
+      (s) => s.capture !== undefined || s.finalize !== undefined,
+    ) ||
     services.activeOperations.size > 0 ||
     services.housekeepingOperations.size > 0
   );
@@ -68,14 +77,14 @@ export function startBootHousekeeping(services: ExtensionServices): Promise<void
   const t = setTimeout(() => {
     void sweepOrphanTempIndexes().catch(() => undefined);
   }, 2_000);
-  t.unref?.();
+  t.unref();
   return services.bootEviction;
 }
 
-export function activeSessionHashes(services: ExtensionServices): ReadonlySet<string> {
+function activeSessionHashes(services: ExtensionServices): ReadonlySet<string> {
   const hashes = new Set<string>(services.explicitActiveHashes);
   for (const [sessionId, state] of services.sessions) {
-    if (state.navigation || state.pending || state.initialization) {
+    if (state.navigation || state.turn?.phase === "ready" || state.initialization) {
       hashes.add(checkpointNamespace(sessionId));
     }
   }
@@ -97,7 +106,7 @@ export function expireRepository(
   if (existing) return existing;
   const expiration = (async () => {
     // Before expiry: a stale lock would fail its deletions and the gc below.
-    await removeStalePackedRefsLock(repository.storeDir);
+    await removeStaleGitLocks(repository.storeDir);
     const refsRemoved = await expireGitSessionHistories(
       repository,
       git,
@@ -108,7 +117,12 @@ export function expireRepository(
     if (refsRemoved === 0 && !(await storeNeedsGc(repository.storeDir))) return;
     // Detached from the expiration promise and from shutdown's wait: neither
     // may wait out a gc.
-    void track(() => services.gcQueue.schedule(repository), services.housekeepingOperations);
+    void track(async () => {
+      const ran = await services.gcQueue.schedule(repository);
+      // The gc that holds the store may have claimed the deletion's mark yet
+      // listed the refs before it: mark again, or nothing gcs them later.
+      if (!ran && refsRemoved > 0) await markGcPending(repository.storeDir);
+    }, services.housekeepingOperations);
   })().catch(() => undefined);
   services.expirationPromises.set(key, expiration);
   return expiration;
@@ -142,6 +156,41 @@ export async function sweepPrivateRepoRetention(services: ExtensionServices): Pr
   }
 }
 
+/** Gap between re-sweeps: 12 h, or a quarter of a shorter retention (fractions
+ *  of a day are allowed) so a secret outlives it by at most a quarter; never
+ *  under `floorMs`. 0 keeps history forever, but the sweep still retries gcs. */
+export function retentionResweepIntervalMs(retentionDays: number, floorMs: number): number {
+  const capMs = 12 * 60 * 60 * 1000;
+  if (retentionDays <= 0) return capMs;
+  return Math.min(capMs, Math.max(floorMs, (retentionDays * 24 * 60 * 60 * 1000) / 4));
+}
+
+/** Re-runs retention for a long-lived process: `expireRepository` caches per
+ *  store and the first session starts the sweep only once, so without this a
+ *  process left open past `retentionDays` never expires anything again.
+ *  Chains after the previous sweep (the field always names the latest
+ *  retention work, so a slow sweep is never overlapped) and in-flight
+ *  expiries, then drops only the cache entries it waited on (an expiry
+ *  started meanwhile stays cached). Never rejects. */
+export function resweepRetention(services: ExtensionServices): Promise<void> {
+  const previous = services.privateRetentionSweep;
+  if (!previous || services.flags.closing) return Promise.resolve();
+  const sweep = (async () => {
+    await previous;
+    const settled = [...services.expirationPromises];
+    await Promise.allSettled(settled.map(([, expiration]) => expiration));
+    for (const [key, expiration] of settled) {
+      if (services.expirationPromises.get(key) === expiration) {
+        services.expirationPromises.delete(key);
+      }
+    }
+    if (services.flags.closing) return;
+    await track(() => sweepPrivateRepoRetention(services), services.housekeepingOperations);
+  })().catch(() => undefined);
+  services.privateRetentionSweep = sweep;
+  return sweep;
+}
+
 /** Store housekeeping on the way out, detached so a slow expiry, sweep or
  *  gc never holds the shutdown handler. Turn work, sweeps and gcs (eviction
  *  defers to all of them) and in-flight expiries finish first: a sweep can
@@ -161,9 +210,7 @@ export async function runShutdownHousekeeping(
   await teardown.catch(() => undefined);
   await Promise.allSettled([
     ...services.activeOperations,
-    ...[...services.sessions.values()].flatMap((s) =>
-      s.finalize === undefined ? [] : [s.finalize],
-    ),
+    ...pendingFinalizes(services),
     ...services.housekeepingOperations,
   ]);
   await Promise.allSettled([...services.expirationPromises.values()]);
@@ -178,11 +225,7 @@ export async function runShutdownHousekeeping(
       if (!entry.repository || !entry.git) return;
       const { repository } = entry;
       if (!services.gcQueue.takeCounted(gcKey(repository))) return;
-      try {
-        await stat(repository.storeDir);
-      } catch {
-        return;
-      }
+      if (!(await pathExists(repository.storeDir))) return;
       await services.gcQueue.schedule(repository, runCaptureGc);
     }),
   );

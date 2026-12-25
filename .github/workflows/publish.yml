@@ -20,6 +20,8 @@ jobs:
   verify:
     name: Verify package
     runs-on: ubuntu-latest
+    # Runs in ~2 min; the cap only stops a hung run (same as ci.yml).
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -100,6 +102,7 @@ jobs:
     name: Publish package
     needs: [ci, verify]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write

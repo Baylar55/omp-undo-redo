@@ -17,8 +17,10 @@ import { localRuntimeScope } from "../store/host-identity.js";
  *
  * The TTL is deliberately generous: a stale marker left by a crashed owner
  * merely delays expiration of already-old history, while a false negative
- * durably destroys live undo state. Markers whose owners stopped beating are
- * pruned by the same sweeps so the directory stays bounded.
+ * durably destroys live undo state. A retention under a day shortens it
+ * (`heartbeatTtlMs`), or a closed session would outlive it. Markers whose
+ * owners stopped beating are pruned by the same sweeps so the directory stays
+ * bounded.
  *
  * Mtime alone cannot tell a dead owner from a stopped one: a process
  * suspended (SIGSTOP, Ctrl+Z, laptop sleep) past the TTL stops beating while
@@ -34,7 +36,17 @@ import { localRuntimeScope } from "../store/host-identity.js";
  * one session protect it through whichever beat last.
  */
 const ACTIVE_HEARTBEAT_TTL_MS = 24 * 60 * 60 * 1000;
+/** Three beats of the registry's 10-minute interval: a late one never exposes
+ *  a live session. */
+const MIN_HEARTBEAT_TTL_MS = 30 * 60 * 1000;
 const MAX_PID = 2 ** 31 - 1;
+
+/** How long a marker proves its session in use, for a sweep that keeps history
+ *  `retentionDays`: never longer than that, down to the minimum. */
+export function heartbeatTtlMs(retentionDays: number): number {
+  const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+  return Math.min(ACTIVE_HEARTBEAT_TTL_MS, Math.max(MIN_HEARTBEAT_TTL_MS, retentionMs));
+}
 
 type HeartbeatOwner = { pid: number; runtimeScope: string };
 
@@ -122,7 +134,7 @@ export function touchSessionHeartbeat(historyDir: string, sessionHash: string): 
 }
 
 /** A session this process left: drops its pid claim so the marker ages by
- *  mtime again (24 h from now, as from its last beat before). A plain
+ *  mtime again (from now, as from its last beat before). A plain
  *  truncation suffices, as empty is the end state. A marker naming another
  *  owner keeps its claim. Our own claim is removed if it cannot be emptied,
  *  so it survives only a marker that can be neither written nor removed. An
@@ -143,14 +155,28 @@ export function releaseSessionHeartbeat(historyDir: string, sessionHash: string)
   });
 }
 
+/** Whether a marker or temp was written within `ttlMs`. A future mtime
+ *  (stamped while the clock ran ahead) is reset to now, so the file ages from
+ *  the clock's correction instead of reading fresh forever. */
+async function beatRecently(path: string, mtimeMs: number, ttlMs: number): Promise<boolean> {
+  const now = Date.now();
+  if (mtimeMs > now) {
+    const reset = new Date(now);
+    await utimes(path, reset, reset).catch(() => undefined);
+    return true;
+  }
+  return now - mtimeMs < ttlMs;
+}
+
 export async function sessionHeartbeatIsFresh(
   historyDir: string,
   sessionHash: string,
+  ttlMs = ACTIVE_HEARTBEAT_TTL_MS,
 ): Promise<boolean> {
   const path = activeHeartbeatPath(historyDir, sessionHash);
   try {
     const metadata = await stat(path);
-    if (Date.now() - metadata.mtimeMs < ACTIVE_HEARTBEAT_TTL_MS) return true;
+    if (await beatRecently(path, metadata.mtimeMs, ttlMs)) return true;
   } catch (error) {
     // Only a missing marker proves no owner; any other error may hide one.
     const code = (error as NodeJS.ErrnoException).code;
@@ -176,7 +202,7 @@ export async function pruneStaleHeartbeats(historyDir: string): Promise<void> {
     try {
       const metadata = await stat(path);
       if (!metadata.isFile()) continue;
-      if (Date.now() - metadata.mtimeMs < ACTIVE_HEARTBEAT_TTL_MS) continue;
+      if (await beatRecently(path, metadata.mtimeMs, ACTIVE_HEARTBEAT_TTL_MS)) continue;
       // No reader ever opens a temp, so age alone proves its writer died mid-write.
       if (temporary || !(await ownerIsAlive(path))) {
         await rm(path, { force: true }).catch(() => undefined);

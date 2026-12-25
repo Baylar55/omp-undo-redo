@@ -39,7 +39,9 @@ npm version <version> --no-git-tag-version   # updates package.json + package-lo
 ```
 
 Set the top `CHANGELOG.md` heading to `## [<version>] - YYYY-MM-DD` and describe only this release.
-Set both pinned install commands in `README.md` to `@<version>`.
+Set both pinned install commands in `README.md` to `@<version>`, and the tag in
+`TROUBLESHOOTING_URL` (`src/shared-texts.ts`) to `v<version>`; `npm test` fails until that one
+matches `package.json`.
 
 ```bash
 npm run verify                               # optional locally; publish.yml runs it anyway
@@ -61,7 +63,9 @@ gh run watch <run-id> --exit-status
 ```
 
 The GitHub Release lists merged PRs (`--generate-notes`), not the changelog. If this release has a
-**Breaking** entry or a rollback note, paste it at the top of the release notes.
+**Breaking** entry or a rollback note, paste it at the top of the release notes. Relative links break
+there: replace each `./docs/` prefix with
+`https://github.com/Baylar55/omp-undo-redo/blob/v<version>/docs/` and keep the file name and `#anchor`.
 
 ## Three rules
 

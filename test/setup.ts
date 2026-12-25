@@ -1,5 +1,7 @@
 import { rm } from "node:fs/promises";
 import type * as NodeOs from "node:os";
+import type * as IndexLeasesModule from "../src/snapshot/index-leases.js";
+import type { IndexLeasePool } from "../src/snapshot/index-leases.js";
 import type * as HostIdentityModule from "../src/store/host-identity.js";
 import type { HostIdentity } from "../src/store/host-identity.js";
 import { tmpdir } from "node:os";
@@ -36,6 +38,16 @@ vi.mock("../src/store/host-identity.js", async (importOriginal) => {
 delete process.env.OMP_UNDO_REDO_BLOB_DIR;
 delete process.env.OMP_UNDO_REDO_RETENTION_DAYS;
 delete process.env.OMP_UNDO_REDO_DEBUG;
+// Git exports GIT_DIR, GIT_INDEX_FILE and the like to hooks (`npm run verify`
+// from pre-push); inherited, they would aim the helpers' plain git commands at
+// the user's own repository. Dropped here: every GIT_*, broader than src's
+// STRIPPED_ENV, except GIT_CONFIG_*, which only choose or pass config git reads
+// (a setup may use them to keep tests off a hostile ~/.gitconfig). Names match
+// case-insensitively on Windows, as in src. Must precede GIT_DEFAULT_REF_FORMAT.
+for (const name of Object.keys(process.env)) {
+  const key = process.platform === "win32" ? name.toUpperCase() : name;
+  if (key.startsWith("GIT_") && !key.startsWith("GIT_CONFIG_")) delete process.env[name];
+}
 const storeRoot = join(tmpdir(), `omp-undo-redo-test-store-${process.pid}`);
 const runtimeRoot = join(tmpdir(), `omp-undo-redo-test-runtime-${process.pid}`);
 const stateRoot = join(tmpdir(), `omp-undo-redo-test-state-${process.pid}`);
@@ -58,10 +70,17 @@ afterAll(() =>
 );
 
 // Snapshot index leases live in %TEMP%/omp-undo-redo-index-* until
-// session_shutdown, which most suites never emit. Each test file runs in its
-// own worker process, so its leases are all released here. Imported late:
-// a static import would load index-leases.js before a suite's vi.mock applies.
-afterAll(async () => {
-  const { releaseAllPersistentSnapshotIndices } = await import("../src/snapshot/index-leases.js");
-  await releaseAllPersistentSnapshotIndices();
+// session_shutdown, which most suites never emit: the leases of every pool a
+// test file creates, its extension copies' included, are released after it.
+const leasePools = vi.hoisted(() => [] as IndexLeasePool[]);
+vi.mock("../src/snapshot/index-leases.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof IndexLeasesModule>();
+  class TrackedLeasePool extends actual.IndexLeasePool {
+    constructor() {
+      super();
+      leasePools.push(this);
+    }
+  }
+  return { ...actual, IndexLeasePool: TrackedLeasePool };
 });
+afterAll(() => Promise.all(leasePools.map((pool) => pool.releaseAll())));
