@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
-import { writeJsonAtomic } from "../infra/fs.js";
+import { withRetry } from "../infra/async.js";
+import { HELD_OPEN_RETRY, heldOpen, writeJsonAtomic } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "../store/git-store.js";
 import { touchSessionHeartbeat } from "./liveness.js";
@@ -32,16 +33,22 @@ import {
 import type { StoredHistory, StoredCheckpoint } from "./codec.js";
 import { entryExists, effectiveLeaf } from "./reconstruct.js";
 
+/** Null when git fails. Tried again when git itself reports the failure, which
+ *  a `packed-refs` another program holds open causes; not after a timeout. */
 async function existingRefs(
   git: GitRunner,
   repository: GitRepository,
   prefix: string,
 ): Promise<Map<string, string> | null> {
   try {
-    const result = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
-      env: { GIT_DIR: repository.storeDir },
-    });
-    if (result.code !== 0 || result.error) return null;
+    const result = await withRetry(async () => {
+      const listed = await git(["for-each-ref", "--format=%(refname)%00%(objectname)", prefix], {
+        env: { GIT_DIR: repository.storeDir },
+      });
+      if (listed.code !== 0 && !listed.error) throw new Error(listed.stderr);
+      return listed;
+    }, HELD_OPEN_RETRY);
+    if (result.error) return null;
     const refs = parseRefLines(result.stdout);
     return refs && new Map(refs.map(({ ref, expectedHash }) => [ref, expectedHash]));
   } catch {
@@ -49,10 +56,18 @@ async function existingRefs(
   }
 }
 
+/** The size check and the read of a history file, each tried again while
+ *  another program (an antivirus scan) holds the file open. */
+const statHistory = (path: string): Promise<Stats> =>
+  withRetry(() => stat(path), HELD_OPEN_RETRY, heldOpen);
+const readHistory = (path: string): Promise<string> =>
+  withRetry(() => readFile(path, "utf8"), HELD_OPEN_RETRY, heldOpen);
+
 export class SessionHistoryStore {
   /** Set when a load failed for a reason that may be transient (a git or I/O
-   *  error, not corruption): the file on disk may still be good, so `save`
-   *  refuses to overwrite it with the rebuilt history until a load succeeds. */
+   *  error, not corruption) and outlasted the retries: the file on disk may
+   *  still be good, so `save` refuses to overwrite it with the rebuilt history
+   *  until a load succeeds. */
   private frozen = false;
 
   constructor(
@@ -76,7 +91,7 @@ export class SessionHistoryStore {
     const path = historyPath(this.repository, this.sessionId);
     let metadata: Stats;
     try {
-      metadata = await stat(path);
+      metadata = await statHistory(path);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         if (predecessorId !== undefined && (await this.adoptStoredHistory(reader, predecessorId))) {
@@ -92,7 +107,7 @@ export class SessionHistoryStore {
       if (!metadata.isFile() || metadata.size > MAX_HISTORY_BYTES) {
         return { status: "unavailable", reason: "unusable" };
       }
-      const value = JSON.parse(await readFile(path, "utf8")) as unknown;
+      const value = JSON.parse(await readHistory(path)) as unknown;
       const parsed = parseHistory(value, this.sessionId, this.repository);
       if (!parsed) {
         // A newer version wrote this file: leave it for that version, never overwrite it.
@@ -160,9 +175,9 @@ export class SessionHistoryStore {
   private async adoptStoredHistory(reader: SessionReader, fromSessionId: string): Promise<boolean> {
     try {
       const path = historyPath(this.repository, fromSessionId);
-      const metadata = await stat(path);
+      const metadata = await statHistory(path);
       if (!metadata.isFile() || metadata.size > MAX_HISTORY_BYTES) return false;
-      const value = JSON.parse(await readFile(path, "utf8")) as unknown;
+      const value = JSON.parse(await readHistory(path)) as unknown;
       const parsed = parseHistory(value, fromSessionId, this.repository);
       if (!parsed) return false;
       const leaf = effectiveLeaf(reader);
