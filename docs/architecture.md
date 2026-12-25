@@ -107,8 +107,8 @@ src/
 │   ├── notices.ts               session-level notice texts
 │   ├── navigation.ts            SessionNavigation (cursor, undo/redo, intents)
 │   ├── recovery.ts              settle an undo/redo cut short by a crash
-│   ├── services.ts              ExtensionServices: shared deps + process-wide sets/flags
-│   ├── controller.ts            SessionState record + navigation initialization
+│   ├── services.ts              ExtensionServices: deps, sets and flags of one extension copy; SessionState type
+│   ├── controller.ts            session record lookup and re-keying, navigation initialization
 │   ├── turn.ts                  Turn: one turn's phase and checkpoint, every phase change
 │   ├── turn-start.ts            before_agent_start + tool_call logic, capture tracking
 │   ├── turn-end.ts              agent_end logic, deferred finalize
@@ -125,10 +125,10 @@ src/
 
 - **`host-contract.ts`**: every assumption about the OMP/Pi host that lower layers rely on. When a
   host release changes behavior, read this file first.
-- **`store/`**: a snapshot store is the extension's own bare repository (Git mode borrows the
-  user's objects through alternates; Private-Git owns a worktree-less repository per workspace).
-  `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished, and orphaned
-  temp directories.
+- **`store/`**: a snapshot store is the extension's own repository (Git mode: a bare one that borrows
+  the user's objects through alternates; Private-Git: one per workspace, with the workspace as its
+  worktree). `maintenance/` keeps stores bounded: gc, eviction of stores whose workspace vanished,
+  and orphaned temp directories.
 - **`snapshot/`**: the two snapshots of a turn and restoring one over the worktree. Commit-message
   markers are the single source of what a snapshot left out.
 - **`history/`**: the per-session history file in a store, its schema, expiry and liveness.
@@ -210,14 +210,15 @@ this is how it works.
 - **Session-only fallback.** With no Git binary, when store setup fails, or when `git rev-parse`
   fails for any reason but "not a git repository" (timeout, dubious ownership: Private-Git there
   could ignore an enclosing repository's `.gitignore`), only the session moves; the user is
-  notified once per session. Store setup and an unresolvable repository are retried at the start
-  of every turn (no Git binary and refused workspaces are not), and several processes setting up
-  the same new store retry instead of failing. A non-Git home
-  directory (or any folder above it), a filesystem root, the OS temp directory and the shared temp
-  roots (`/tmp`, `/var/tmp`, `%SystemRoot%\Temp`) are refused outright (`store/private-store.ts`);
-  only the folders themselves, not their subfolders. Other users' homes and other shared folders
-  are not recognized. A store an earlier version created for one of them is evicted once idle for
-  24 hours.
+  notified once per session. A failed `git rev-parse` in a folder that itself holds a `.git`
+  directory is the exception: that directory is used as the repository (`store/discovery.ts`).
+  Store setup and an unresolvable repository are retried at the start of every turn (no Git binary
+  and refused workspaces are not), and several processes setting up the same new store retry
+  instead of failing. A non-Git home directory (or any folder above it), a filesystem root, the OS
+  temp directory and the shared temp roots (`/tmp`, `/var/tmp`, `%SystemRoot%\Temp`) are refused
+  outright (`store/private-store.ts`); only the folders themselves, not their subfolders. Other
+  users' homes and other shared folders are not recognized. A store an earlier version created for
+  one of them is evicted once idle for 24 hours.
 
 In an unborn repository (no commit yet), the checkpoint index is seeded from the first snapshot's
 own tree and the index lease is kept until `HEAD` is born, so later turns reuse the stat cache
@@ -225,11 +226,11 @@ instead of re-hashing the workspace.
 
 ### Snapshot timing
 
-Every wait has a limit; hosts embedding the extension can change the defaults. Each stays under OMP's
-30 s limit on extension handlers, so a very large or slow workspace cannot time the extension out. A
-prompt sent during an undo or redo is the exception: its waits add up (25 s, then 3 s for its own
-snapshot, plus resolving the repository). If OMP stops waiting for it, the turn is at worst recorded
-session-only.
+`/undo` and `/redo` first wait for the agent to become idle, with no limit. The waits below each have
+one; hosts embedding the extension can change the defaults. Each stays under OMP's 30 s limit on
+extension handlers, so a very large or slow workspace cannot time the extension out. A prompt sent
+during an undo or redo is the exception: its waits add up (25 s, then 3 s for its own snapshot, plus
+resolving the repository). If OMP stops waiting for it, the turn is at worst recorded session-only.
 
 | What waits                                                                                | Limit              | When the limit is reached                                                                                                                                |
 | ----------------------------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -505,6 +506,10 @@ idle for at least 24 hours (owner leases and session heartbeats count as activit
 capture, finalization, or `git gc` may be in flight. Eviction renames the store to
 `<hash>.git.evicted-<timestamp>` and removes its contents only after 7 days, so a transient mount,
 lock, or permission hiccup can never cost undo history.
+
+Two kinds of store are evicted without a missing source, once idle for the same 24 hours: one whose
+setup never finished and that holds no refs (it names no source), and a Private-Git store of a
+workspace that is now refused (see [Snapshot modes](#snapshot-modes)).
 
 Each launch records two stamps in the store's `config`, which earlier stores receive the next time
 they are opened:
