@@ -725,6 +725,44 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
+  // Windows caps a command line at 32,767 characters.
+  it.runIf(process.platform === "win32" || process.platform === "darwin")(
+    "undoes and redoes a case-only rename of a folder too big for one command line",
+    async () => {
+      const { cwd, git, snap } = await makeRepo();
+      // The local runner reports a command that could not start as exit 1.
+      const restoring = createGitRunner(cwd, { env: snap.env });
+      try {
+        const files = Array.from({ length: 900 }, (_, i) => `component-with-a-long-name-${i}.ts`);
+        await mkdir(join(cwd, "lib"));
+        await Promise.all(files.map((name) => writeFile(join(cwd, "lib", name), `${name}\n`)));
+        await initializeBranch(git, cwd);
+        const before = pendingCheckpoint(await prepareBeforeTurn(snap, "case-folder", defaultPool));
+        await git(["mv", "lib", "lib-moving"]);
+        await git(["mv", "lib-moving", "Lib"]);
+        await git(["commit", "-qm", "rename"]);
+        const after = completedCheckpoint(
+          await finishAfterTurn(snap, before, null, null, defaultPool),
+        );
+
+        for (const [source, target, folder] of [
+          [after.afterHash, after.beforeHash, "lib"],
+          [after.beforeHash, after.afterHash, "Lib"],
+        ] as const) {
+          const applied = await applyCheckpoint(restoring, source, target);
+          expect(applied.status).toBe("applied");
+          expect((await readdir(cwd)).filter((name) => name !== ".git").sort()).toEqual(
+            [folder, "tracked.txt"].sort(),
+          );
+          expect((await readdir(join(cwd, folder))).sort()).toEqual([...files].sort());
+          expect(await readFile(join(cwd, folder, files[899]!), "utf8")).toBe(`${files[899]}\n`);
+        }
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("navigates a completed turn with no file changes", async () => {
     const { cwd, git, snap } = await makeRepo();
     try {

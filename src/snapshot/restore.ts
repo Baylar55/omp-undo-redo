@@ -420,10 +420,12 @@ async function applyPatch(
       "--dst-prefix=b/",
       "--exit-code",
       "--binary",
-      sourceHash,
-      effectiveTarget,
     ];
-    const diff = await invoke(git, [...diffArgs, `--output=${patchPath}`], restore);
+    const diff = await invoke(
+      git,
+      [...diffArgs, `--output=${patchPath}`, sourceHash, effectiveTarget],
+      restore,
+    );
     // A killed or unspawnable child also exits 1, which is `--exit-code`'s
     // "there were differences": without this the truncated patch `--output`
     // already wrote would be applied and reported as a complete restore.
@@ -461,21 +463,26 @@ async function applyPatch(
     // before deleting anything) reports it as "already exists". Those
     // creations go to a second patch applied once the first has deleted the
     // old file; checking only the first is complete: the created path is
-    // the old file, whose deletion it checks.
+    // the old file, whose deletion it checks. The two patches meet at a tree
+    // without the creations, built over stdin: listed as pathspecs, those of a
+    // renamed folder overrun Windows' 32K command line.
     const deferred = await caseTwinCreations(worktree, changes);
     let createPath: string | null = null;
     if (deferred.length > 0) {
       createPath = join(tempDirectory, "case-renames.patch");
-      for (const [output, magic] of [
-        [patchPath, "top,exclude,literal"],
-        [createPath, "top,literal"],
+      const removal = `0 ${"0".repeat(sourceHash.length)}`;
+      const middle = await pinnedTree(
+        git,
+        effectiveTarget,
+        deferred.map((path) => `${removal}\t${path}\0`),
+        tempDirectory,
+      );
+      if (!middle) return "failed";
+      for (const [output, from, to] of [
+        [patchPath, sourceHash, middle],
+        [createPath, middle, effectiveTarget],
       ] as const) {
-        const pathspecs = deferred.map((path) => `:(${magic})${path}`);
-        const split = await invoke(
-          git,
-          [...diffArgs, `--output=${output}`, "--", ...pathspecs],
-          restore,
-        );
+        const split = await invoke(git, [...diffArgs, `--output=${output}`, from, to], restore);
         if (split.error || split.code !== 1) return "failed";
       }
     }
