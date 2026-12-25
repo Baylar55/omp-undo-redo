@@ -488,23 +488,12 @@ describe("private-repo housekeeping", () => {
         const worktree = join(parent, "C# proj; 2");
         await mkdir(worktree);
         const repoEntry = `${"e".repeat(64)}.git`;
-        const gitDir = join(reposDir, repoEntry);
-        await mkdir(gitDir, { recursive: true });
-        await createGitRunner(reposDir)([
-          "config",
-          "--file",
-          join(gitDir, "config"),
-          "core.worktree",
-          worktree,
-        ]);
+        const gitDir = await idleStore(reposDir, repoEntry, [["core.worktree", worktree]]);
         expect(await readFile(join(gitDir, "config"), "utf8")).toContain('"');
-        await backdateRepo(gitDir);
-        ompUndoRedo(new FakeExtensionApi() as never, {});
-        const changed = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        );
-        expect(changed).toBe(false);
+        expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+        // The live workspace alone kept it: without one the same store goes.
+        await rm(worktree, { recursive: true });
+        expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
       } finally {
         await rm(parent, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -747,31 +736,21 @@ describe("private-repo housekeeping", () => {
   });
 
   it("skips eviction while a gc.pid file marks the repo as in use", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-gcpid-"));
-    try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-gcpid-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        const [repoEntry] = await readdir(reposDir);
-        const gitDir = join(reposDir, repoEntry);
-        await backdateRepo(gitDir);
-        await writeFile(join(gitDir, "gc.pid"), "999999\n");
-        await pi.emit("session_shutdown", ctx);
-        // Wait out the full would-be eviction window; the pidfile must have
-        // kept the rename from ever happening.
-        const kept = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        ).then((changed) => !changed);
-        expect(kept).toBe(true);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
-    } finally {
-      await rmRetry(cwd);
-    }
+    await withHermeticStore(async (reposDir) => {
+      const repoEntry = `${"9".repeat(64)}.git`;
+      const gitDir = await idleStore(reposDir, repoEntry, [
+        ["core.worktree", join(dirname(reposDir), "vanished")],
+      ]);
+      const pidFile = join(gitDir, "gc.pid");
+      await writeFile(pidFile, "999999\n");
+      // The new file also touched the directory: only the pidfile may count.
+      const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await utimes(gitDir, stale, stale);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+
+      await utimes(pidFile, stale, stale);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
+    });
   });
 
   it("evicts an idle store once maintenance released its lock, not while it is held", async () => {
@@ -797,30 +776,18 @@ describe("private-repo housekeeping", () => {
   });
 
   it("does not treat a statable workspace path as vanished", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-file-"));
-    try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-file-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        const [repoEntry] = await readdir(reposDir);
-        await backdateRepo(join(reposDir, repoEntry));
-        // The path exists again — but as a file. stat succeeds, so nothing
-        // may be read as "gone".
-        await writeFile(cwd, "placeholder\n");
-        await pi.emit("session_shutdown", ctx);
-        const kept = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        ).then((changed) => !changed);
-        expect(kept).toBe(true);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
-    } finally {
-      await rmRetry(cwd);
-    }
+    await withHermeticStore(async (reposDir) => {
+      const workspace = join(dirname(reposDir), "workspace");
+      const repoEntry = `${"8".repeat(64)}.git`;
+      await idleStore(reposDir, repoEntry, [["core.worktree", workspace]]);
+      // The path exists, but as a file: stat succeeds, so nothing may be read
+      // as "gone".
+      await writeFile(workspace, "placeholder\n");
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+
+      await rm(workspace);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
+    });
   });
 
   it("expires and prunes aged history in a private repo no session reopens", async () => {

@@ -243,7 +243,7 @@ describe("bounded capture lifecycle", () => {
       expect(ctx.leaf).toBe("leafN");
       await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("changed-again\n");
     } finally {
-      await waitForAdds(3).catch(() => undefined);
+      await waitForAdds(2).catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, 100));
       await rmRetry(cwd);
     }
