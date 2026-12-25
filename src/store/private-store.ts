@@ -49,12 +49,6 @@ export const DEFAULT_EXCLUDES = [
  *  which a negation can make significant). */
 const LEGACY_EXCLUDES = new Set<string>(DEFAULT_EXCLUDES.map((entry) => entry.slice(0, -1)));
 
-/** Per-workspace private repositories: a non-git workspace is snapshotted
- *  through a private git repo stored under the omp state root, keyed by the
- *  sha256 of the canonical workspace path. The worktree is pointed at the
- *  workspace via `core.worktree`, so `git add` reads the real workspace while
- *  all objects, refs, and the index live outside it. */
-
 /** Applied once, when a store is set up or its abandoned setup is redone (see
  *  `setupState`). A key added here reaches only stores set up afterwards:
  *  existing stores need a migration like the `core.sharedRepository` and
@@ -161,7 +155,10 @@ async function updateExclude(gitDir: string, worktree: string, storeRoot: string
   }
 }
 
-/** Ensures a private git repository exists for `cwd` under `storeRoot`.
+/** Ensures a private git repository exists for `cwd`, a workspace without one
+ *  of its own, under `storeRoot`. `core.worktree` points it at the workspace,
+ *  so `git add` reads the real files while all objects, refs and the index live
+ *  outside it.
  *  Idempotent: a finished store skips init/config but still gets the exclude
  *  entries. One whose setup was abandoned (see `setupState`) is redone; `git
  *  init` is repeated only when it never finished, because a second one resets

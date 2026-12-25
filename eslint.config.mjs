@@ -47,7 +47,7 @@ const above = (...allowed) => ALL.filter((p) => !allowed.includes(p));
 
 export default [
   {
-    ignores: ["dist/**", "coverage/**", "node_modules/**"],
+    ignores: ["dist/**", "coverage/**"],
   },
   {
     files: ["src/**/*.ts", "test/**/*.ts"],

@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, stat, utimes } from "node:fs/promises";
 import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import type { GitRepository, GitRunner, OwnershipMode } from "../types.js";
+import { timedOutAfter } from "../infra/async.js";
 import type { RefSpec } from "../infra/git-parse.js";
 import { renameWithRetry, writeExclusive } from "../infra/fs.js";
 import { deleteRefsBatched, listRefs, markGcPending } from "./refs.js";
@@ -266,7 +266,7 @@ export class CheckpointOwnerRegistry {
     this.ownerId =
       configuredOwnerId && isCanonicalUuid(configuredOwnerId) ? configuredOwnerId : randomUUID();
     this.hostname = options.hostname ?? systemHostname();
-    this.shutdownWaitMs = Math.max(1, options.shutdownWaitMs ?? DEFAULT_SHUTDOWN_WAIT_MS);
+    this.shutdownWaitMs = options.shutdownWaitMs ?? DEFAULT_SHUTDOWN_WAIT_MS;
     this.now = options.now ?? (() => new Date());
     this.probePid = options.probePid ?? ((pid) => process.kill(pid, 0));
     this.hostIdentityPromise = (
@@ -404,10 +404,7 @@ export class CheckpointOwnerRegistry {
   async shutdown(): Promise<void> {
     clearInterval(this.heartbeat);
     this.heartbeat = undefined;
-    const scans = [...this.scans];
-    if (scans.length > 0) {
-      await Promise.race([Promise.allSettled(scans), sleep(this.shutdownWaitMs)]);
-    }
+    await timedOutAfter(Promise.all(this.scans), this.shutdownWaitMs);
     for (const { repository, git } of this.initialized.values()) {
       const refs = await enumerateOwnerRefs(
         git,
