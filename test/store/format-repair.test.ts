@@ -13,6 +13,8 @@ const { fake } = vi.hoisted(() => ({
     reads: [] as string[],
     /** Error code of each rename of the store; "ok" once used up. */
     renames: [] as string[],
+    /** Error code of every listing of the store's refs; "" lists them. */
+    refs: "",
     configReads: 0,
     events: [] as Array<Record<string, unknown>>,
   },
@@ -30,6 +32,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return actual.readFile(path, encoding);
     },
+    readdir: (async (...args: Parameters<typeof actual.readdir>) => {
+      if (basename(String(args[0])) === "refs" && fake.refs)
+        throw Object.assign(new Error(fake.refs), { code: fake.refs });
+      return actual.readdir(...args);
+    }) as typeof actual.readdir,
     rename: async (from: string, to: string) => {
       if (to.includes(".evicted-")) {
         const step = fake.renames.shift() ?? "ok";
@@ -64,6 +71,7 @@ describe("moving aside a store of the wrong object format", () => {
     name: string;
     reads?: string[];
     renames?: string[];
+    refs?: string;
     outcome: string;
     attempts: number;
   }>([
@@ -95,7 +103,9 @@ describe("moving aside a store of the wrong object format", () => {
     },
     { name: "the rename fails for good", renames: ["ENOSPC"], outcome: "ENOSPC", attempts: 1 },
     { name: "the rename error has no code", renames: [""], outcome: "rename-failed", attempts: 1 },
-  ])("$name: $outcome after $attempts", async ({ reads, renames, outcome, attempts }) => {
+    // It may hold someone's undo history.
+    { name: "its refs cannot be read", refs: "EACCES", outcome: "refs-unreadable", attempts: 0 },
+  ])("$name: $outcome after $attempts", async ({ reads, renames, refs, outcome, attempts }) => {
     const commonDir = join(root, "repo", ".git");
     const storeRoot = join(root, "store");
     const storeDir = privateRepositoryPath(storeRoot, commonDir);
@@ -105,7 +115,13 @@ describe("moving aside a store of the wrong object format", () => {
       join(storeDir, "config"),
       "[extensions]\n\tobjectformat = sha256\n[omp-undo-redo]\n\tcommondir = repo\n",
     );
-    Object.assign(fake, { reads: reads ?? [], renames: renames ?? [], configReads: 0, events: [] });
+    Object.assign(fake, {
+      reads: reads ?? [],
+      renames: renames ?? [],
+      refs: refs ?? "",
+      configReads: 0,
+      events: [],
+    });
 
     const worktree = join(root, "repo");
     await ensureGitSnapshotStore(factory, { worktree, gitDir: commonDir, commonDir }, storeRoot);

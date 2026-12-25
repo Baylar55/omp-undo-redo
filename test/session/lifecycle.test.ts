@@ -17,6 +17,7 @@ import {
   type TestEntry,
 } from "../helpers/index.js";
 import { runtimeRootDirectory, checkpointNamespace } from "../../src/infra/paths.js";
+import { restoreIntentPath } from "../../src/history/layout.js";
 
 /** Lifecycle tests tear down whole workspaces whose captures may still be
  *  settling, so they retry longer than the shared default. */
@@ -1112,6 +1113,35 @@ describe("resumed session history", () => {
       }
     });
 
+    it.each([
+      ["killed before it wrote a file", undefined],
+      ["whose record was cut short", '{"direction":"undo","beforeRef":"refs/omp-'],
+    ])("drops the record of an undo %s, and undoes as usual", async (_, record) => {
+      const cwd = await makeRepository();
+      const sessionId = "killed-undo-unchanged";
+      try {
+        await killed(cwd, sessionId, "undo");
+        // As if apply had never started: the files are still the turn's.
+        await writeFile(join(cwd, "tracked.txt"), "changed\n");
+        await writeFile(join(cwd, "other.txt"), "changed\n");
+        const path = restoreIntentPath(await gitRepository(cwd), checkpointNamespace(sessionId));
+        await access(path);
+        if (record !== undefined) await writeFile(path, record);
+
+        const { pi, ctx } = await restart(cwd, sessionId);
+        expect(ctx.ui.notifications).toEqual([]);
+        await expect(access(path)).rejects.toThrow();
+        expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("changed\n");
+        await pi.runCommand("undo", ctx);
+        expect(ctx.leaf).toBe(prompt.id);
+        expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("base\n");
+        expect(await readFile(join(cwd, "other.txt"), "utf8")).toBe("base\n");
+        await pi.emit("session_shutdown", ctx);
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
+
     it("moves the cursor forward after a killed redo", async () => {
       const cwd = await makeRepository();
       const sessionId = "killed-redo-completed";
@@ -1132,6 +1162,31 @@ describe("resumed session history", () => {
         await rmRetry(cwd);
       }
     });
+  });
+
+  it("refuses a command that outwaited the agent into the shutdown", async () => {
+    const cwd = await makeRepository();
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never);
+      const ctx = await prepareUndoneSession(pi, cwd, "closing-session");
+      const navigate = vi.spyOn(ctx, "navigateTree");
+      const idle = Promise.withResolvers<void>();
+      ctx.waitForIdle = () => idle.promise;
+      const redo = pi.runCommand("redo", ctx);
+      const undo = pi.runCommand("undo", ctx);
+      await pi.emit("session_shutdown", ctx);
+      idle.resolve();
+      await Promise.all([redo, undo]);
+      expect(ctx.ui.notifications.slice(-2).map(({ message }) => message)).toEqual([
+        "Redo is unavailable while the session is closing.",
+        "Undo is unavailable while the session is closing.",
+      ]);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("base\n");
+    } finally {
+      await rmRetry(cwd);
+    }
   });
 
   it("restores multi-turn undo and redo checkpoints across runtime restarts when undone turns exist", async () => {

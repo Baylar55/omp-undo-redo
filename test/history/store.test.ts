@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type * as Fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { historyPath } from "../../src/history/layout.js";
 import { SessionHistoryStore } from "../../src/history/store.js";
 import type { GitRepository, GitRunner, SessionOnlyCheckpoint } from "../../src/types.js";
 
@@ -125,6 +126,28 @@ describe("a session used in two linked worktrees", () => {
       status: "unavailable",
       reason: "other_worktree",
     });
+  });
+});
+
+type StoredFile = { repository: GitRepository; [key: string]: unknown };
+
+it.each<[string, (stored: StoredFile) => StoredFile]>([
+  ["another session", (stored) => ({ ...stored, sessionHash: "f".repeat(64) })],
+  [
+    "another repository",
+    (stored) => ({ ...stored, repository: { ...stored.repository, commonDir: "elsewhere" } }),
+  ],
+  ["a cursor past its last turn", (stored) => ({ ...stored, currentIndex: 1 })],
+  ["a cursor before its first turn", (stored) => ({ ...stored, currentIndex: -2 })],
+])("refuses a history file with %s", async (_, change) => {
+  // Copied, restored from a backup or edited by hand: undo would restore files
+  // from snapshots of another conversation or another worktree.
+  const path = historyPath(repository, "session");
+  const stored = JSON.parse(await readFile(path, "utf8")) as StoredFile;
+  await writeFile(path, JSON.stringify(change(stored)));
+  expect(await store("session").load(reader)).toEqual({
+    status: "unavailable",
+    reason: "unusable",
   });
 });
 

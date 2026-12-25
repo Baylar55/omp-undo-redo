@@ -225,7 +225,14 @@ describe("Pi event order", () => {
     }
   });
 
-  it("keeps redo across a quit, like a restart", async () => {
+  // `/new` is covered above. A reason a later Pi adds must not cost the redo.
+  it.each([
+    ["keeps", "quit"],
+    ["keeps", "reload"],
+    ["keeps", "a-later-reason"],
+    ["clears", "resume"],
+    ["clears", "fork"],
+  ])("%s redo across a shutdown for %s", async (outcome, reason) => {
     const cwd = await makeRepository();
     try {
       const ctx = piContext(cwd, "pi-quit-redo");
@@ -237,7 +244,7 @@ describe("Pi event order", () => {
       ctx.branch = [prompt, response];
       ctx.entries = [prompt, response];
       await pi.runCommand("undo", ctx);
-      await pi.emit("session_shutdown", ctx, { type: "session_shutdown", reason: "quit" });
+      await pi.emit("session_shutdown", ctx, { type: "session_shutdown", reason });
 
       const resumed = piContext(cwd, "pi-quit-redo");
       resumed.leaf = prompt.id;
@@ -250,8 +257,9 @@ describe("Pi event order", () => {
       };
       const again = await start(resumed, "resume");
       await again.runCommand("redo", resumed);
-      expect(resumed.leaf).toBe(response.id);
-      await expect(read(cwd, "tracked.txt")).resolves.toBe("one\n");
+      const kept = outcome === "keeps";
+      expect(resumed.leaf).toBe(kept ? response.id : prompt.id);
+      await expect(read(cwd, "tracked.txt")).resolves.toBe(kept ? "one\n" : "base\n");
       await again.emit("session_shutdown", resumed, { type: "session_shutdown", reason: "quit" });
     } finally {
       await rmRetry(cwd);

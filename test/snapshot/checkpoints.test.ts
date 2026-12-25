@@ -732,6 +732,56 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
+  // The rename is applied as two patches, deletions first: when the second one
+  // fails before writing, the file is gone under either name.
+  it.runIf(process.platform === "win32" || process.platform === "darwin").each([
+    ["before writing", false],
+    ["after writing", true],
+  ])("puts a case-only rename back when its second patch fails %s", async (_, writes) => {
+    const { cwd, git, snap } = await makeRepo();
+    try {
+      await initializeBranch(git, cwd);
+      const contents = await readFile(join(cwd, "tracked.txt"), "utf8");
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "case-fails", defaultPool));
+      await git(["mv", "tracked.txt", "Tracked.txt"]);
+      await git(["commit", "-qm", "rename"]);
+      await writeFile(join(cwd, "other.txt"), "other\n");
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+      let applies = 0;
+      const failing: GitRunner = Object.assign(
+        async (args: string[], options?: Parameters<GitRunner>[1]) => {
+          if (!args.includes("apply") || args.includes("--check") || ++applies < 2) {
+            return snap(args, options);
+          }
+          if (writes) await snap(args, options);
+          return { stdout: "", stderr: "error: cannot write", code: 1 };
+        },
+        { cwd: snap.cwd, env: snap.env },
+      );
+
+      expect(await applyCheckpoint(failing, after.afterHash, after.beforeHash)).toEqual({
+        status: "failed",
+      });
+      expect(applies).toBe(2);
+      expect((await readdir(cwd)).filter((name) => name !== ".git").sort()).toEqual([
+        "Tracked.txt",
+        "other.txt",
+      ]);
+      expect(await readFile(join(cwd, "Tracked.txt"), "utf8")).toBe(contents);
+      expect(await readFile(join(cwd, "other.txt"), "utf8")).toBe("other\n");
+
+      // Nothing half done is left in the way of the retry.
+      expect(await applyCheckpoint(snap, after.afterHash, after.beforeHash)).toMatchObject({
+        status: "applied",
+      });
+      expect((await readdir(cwd)).filter((name) => name !== ".git")).toEqual(["tracked.txt"]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   // Windows caps a command line at 32,767 characters.
   it.runIf(process.platform === "win32" || process.platform === "darwin")(
     "undoes and redoes a case-only rename of a folder too big for one command line",
@@ -2340,6 +2390,43 @@ describe("history-safe Git checkpoints", () => {
       await releasePersistentSnapshotIndices(["unborn"]);
     }
   });
+
+  it.each(["during a turn", "between two turns"])(
+    "drops an unborn index once the first commit is made %s",
+    async (when) => {
+      // That index takes every file for untracked and drops the ignored ones:
+      // kept, it would leave a file HEAD now tracks out of the snapshots.
+      const { cwd, git, snap } = await makeRepo();
+      const sessionId = "unborn-then-born";
+      const firstCommit = async () => {
+        await writeFile(join(cwd, ".gitignore"), "tracked-anyway.txt\n");
+        await git(["add", "."]);
+        await git(["add", "-f", "tracked-anyway.txt"]);
+        await git(["commit", "-qm", "first"]);
+      };
+      const tree = (commit: string) => text(snap, ["rev-parse", `${commit}^{tree}`]);
+      try {
+        await writeFile(join(cwd, "tracked-anyway.txt"), "tracked\n");
+        const before = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+        if (when === "during a turn") await firstCommit();
+        const after = completedCheckpoint(
+          await finishAfterTurn(snap, before, null, null, defaultPool),
+        );
+        if (when === "between two turns") {
+          await firstCommit();
+          const next = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
+          expect(await tree(next.beforeHash)).toBe(await tree("HEAD"));
+        } else {
+          expect(await tree(after.afterHash)).toBe(await tree("HEAD"));
+        }
+        expect(await text(snap, ["ls-tree", "--name-only", "HEAD"])).toContain(
+          "tracked-anyway.txt",
+        );
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("keeps files created mid-session in the unborn index instead of resetting them", async () => {
     const { cwd, snap } = await makeRepo();

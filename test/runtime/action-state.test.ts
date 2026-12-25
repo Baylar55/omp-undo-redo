@@ -303,6 +303,42 @@ describe("runtime action-state store", () => {
     expect(await readdir(join(root, "109"))).toEqual(["precious.txt"]);
   });
 
+  it.each([
+    ["another host's", { hostname: "other-host" }],
+    ["another program's", { protocol: "someone-else/runtime" }],
+  ])("never replaces %s directory, however old, and publishes nothing", async (_, marked) => {
+    // On a shared root the same pid can be alive on that host.
+    const root = await makeRoot();
+    const directory = join(root, "133");
+    const ancient = new Date(Date.now() - 48 * 60 * 60 * 1_000);
+    const marker = JSON.stringify({
+      schemaVersion: 1,
+      protocol: "omp-undo-redo/runtime",
+      runtimeId: "theirs",
+      pid: 133,
+      hostname: hostname(),
+      runtimeScope: scope,
+      startedAt: ancient.toISOString(),
+      ...marked,
+    });
+    await mkdir(join(directory, "sessions"), { recursive: true });
+    await writeFile(join(directory, "runtime.json"), marker);
+    await writeFile(join(directory, "sessions", "theirs.json"), "{}");
+    await utimes(directory, ancient, ancient);
+
+    const store = new RuntimeActionStateStore({
+      rootDirectory: root,
+      pid: 133,
+      resolveRuntimeScope,
+    });
+    await store.publishNavigation("session", state(0), "turn");
+    await store.shutdown();
+
+    expect(await readdir(root)).toEqual(["133"]);
+    expect(await readFile(join(directory, "runtime.json"), "utf8")).toBe(marker);
+    expect(await readdir(join(directory, "sessions"))).toEqual(["theirs.json"]);
+  });
+
   it("replaces another runtime scope's directory only once it is ancient", async () => {
     // A container sharing the root has its own pid 130/131: same number, not ours.
     const root = await makeRoot();

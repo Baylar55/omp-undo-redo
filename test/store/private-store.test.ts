@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import type { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import type * as Fs from "node:fs/promises";
 import {
   chmod,
   mkdir,
@@ -44,8 +45,23 @@ import { resolveBackend } from "../../src/store/backend.js";
 import { createSnapshotCommit } from "../../src/snapshot/tree.js";
 import { historyDirectory } from "../../src/history/layout.js";
 
+/** `readFile` of a store's `info/exclude` rejects while set, as one another
+ *  program holds open would. */
+const excludeGate = vi.hoisted(() => ({ locked: false }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof Fs>();
+  return {
+    ...actual,
+    readFile: ((...args: Parameters<typeof actual.readFile>) =>
+      excludeGate.locked && /info[\\/]exclude$/.test(String(args[0]))
+        ? Promise.reject(Object.assign(new Error("EBUSY"), { code: "EBUSY" }))
+        : actual.readFile(...args)) as typeof actual.readFile,
+  };
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
+  excludeGate.locked = false;
 });
 
 const factory = (cwd: string, env?: Record<string, string>): GitRunner =>
@@ -1111,6 +1127,32 @@ describe("private per-workspace git repositories", () => {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it("never rewrites an info/exclude it cannot read", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omp-private-exclude-locked-"));
+    const storeRoot = await mkdtemp(join(tmpdir(), "omp-private-store-"));
+    try {
+      const repository = await ensurePrivateGitRepository(factory, cwd, storeRoot);
+      const excludePath = join(repository!.gitDir, "info", "exclude");
+      // Without the managed entries, so every launch wants to write the file.
+      // Taken for empty, it would lose the line that keeps a secret out of the
+      // snapshots.
+      await writeFile(excludePath, "my-secret-dir/\n");
+
+      excludeGate.locked = true;
+      expect(await ensurePrivateGitRepository(factory, cwd, storeRoot)).toBeNull();
+      excludeGate.locked = false;
+      expect(await readFile(excludePath, "utf8")).toBe("my-secret-dir/\n");
+
+      expect(await ensurePrivateGitRepository(factory, cwd, storeRoot)).toEqual(repository);
+      const lines = (await readFile(excludePath, "utf8")).split("\n");
+      expect(lines).toEqual(expect.arrayContaining(["my-secret-dir/", ...DEFAULT_EXCLUDES]));
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await rm(storeRoot, { recursive: true, force: true });
+    }
+  });
+
   it("canonicalizes the store root so junction/8.3 alias spellings yield one gitDir", async () => {
     // Regression: on machines whose TEMP/user dir is spelled in 8.3 short form
     // (e.g. C:\Users\BAYLAR~1.SAD\...), a checkpoint recorded the canonical

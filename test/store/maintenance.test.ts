@@ -775,6 +775,33 @@ describe("private-repo housekeeping", () => {
     });
   });
 
+  it("keeps recent trash, and evicts and purges nothing while a store may be in use", async () => {
+    await withHermeticStore(async (reposDir) => {
+      const day = 24 * 60 * 60 * 1000;
+      const abandoned = `${"7".repeat(64)}.git`;
+      const recent = `recent.git.evicted-${Date.now() - 6 * day}`;
+      const aged = `aged.git.evicted-${Date.now() - 8 * day}`;
+      const vanished: Array<[string, string]> = [
+        ["core.worktree", join(dirname(reposDir), "vanished")],
+      ];
+      for (const entry of [abandoned, recent, aged]) await idleStore(reposDir, entry, vanished);
+
+      // A capture or restore in flight: its git may be writing into any store.
+      await evictStalePrivateRepos(
+        (cwd, env) => createGitRunner(cwd, { env }),
+        () => true,
+      );
+      expect((await readdir(reposDir)).sort()).toEqual([abandoned, aged, recent].sort());
+
+      // Trash is the only way back from a wrong eviction for its 7 days.
+      expect(await sweep(reposDir, [abandoned])).toEqual({ [abandoned]: true });
+      const left = await readdir(reposDir);
+      expect(left).toContain(recent);
+      expect(left).not.toContain(aged);
+      expect(await readFile(join(reposDir, recent, "config"), "utf8")).toContain("vanished");
+    });
+  });
+
   it("does not treat a statable workspace path as vanished", async () => {
     await withHermeticStore(async (reposDir) => {
       const workspace = join(dirname(reposDir), "workspace");
