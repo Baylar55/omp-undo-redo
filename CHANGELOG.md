@@ -43,6 +43,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - A failed `/undo` or `/redo` could lose your own later edits to the turn's files; they are now put back, and if that is not possible the message names a folder with copies.
 - In a partial clone with a sparse checkout, the first snapshot downloaded every file outside the checkout into the snapshot store, and offline `/undo` could not restore files.
 - In a sparse checkout, one new file outside the checked-out folders turned file undo off for the turn, and `/undo` left a turn's edits to tracked files there in place, yet reported success.
+- Quitting right after a turn, or while a background job kept it open, lost its file undo: after a restart `/undo` moved only the conversation back; quitting now waits up to 1 s to save such a turn.
 - Windows: `/undo` and `/redo` failed for a turn that changed only the letter case of a big folder's name (hundreds of files).
 - The README said edits made after the turn are safe from `/undo`, but not that a turn [can outlast the agent's reply](./README.md#usage), for example while background jobs or subagents run.
 

@@ -1,11 +1,11 @@
 import type { AnyContext } from "../host-contract.js";
+import { effectiveLeaf } from "../history/reconstruct.js";
 import { timedOutAfter } from "../infra/async.js";
 import { reportFailure } from "../infra/debug-log.js";
 import { finishAfterTurn } from "../snapshot/capture.js";
 import { releaseCheckpoint, retainCheckpointForResume } from "../snapshot/checkpoint-refs.js";
 import type { SessionOnlyCheckpoint } from "../types.js";
 import {
-  createNavigation,
   ensureNavigation,
   liveSessionId,
   notifySessionOnly,
@@ -77,7 +77,8 @@ function beginFinalizeTurn(
  *  session has none (a turn can finalize before any navigation was built).
  *  `typed.sessionManager` is live: a deferred finalize can outlive a `/new` or
  *  `/resume`, and then a navigation built from it would belong to the wrong
- *  session. Null means the session cannot be resolved safely. */
+ *  session. Null means the session cannot be resolved safely, or that shutdown
+ *  began before the session had any. */
 async function resolveNavigation(
   services: ExtensionServices,
   typed: AnyContext,
@@ -91,11 +92,7 @@ async function resolveNavigation(
   // For the folder the turn started in: the session may have moved since, and
   // the new folder's navigation must never hold a checkpoint of the old one.
   const turnCtx = { ...typed, cwd: state.backend?.cwd ?? typed.cwd };
-  const nav =
-    (await ensureNavigation(services, turnCtx, turnStartLeaf)) ??
-    createNavigation(typed, sessionId, undefined, services.runtimeStore, services.gitRunnerFor);
-  state.navigation = nav;
-  return nav;
+  return ensureNavigation(services, turnCtx, turnStartLeaf);
 }
 
 /** Records a turn without a file checkpoint and warns once per (session,
@@ -131,7 +128,7 @@ async function finalizeTurn(
   await turn.captured;
   const before = turn.take();
   if (!before) return;
-  if (services.flags.closing) {
+  if (services.flags.finalizesCut) {
     await releasePending(services, before);
     return;
   }
@@ -153,7 +150,7 @@ async function finalizeTurn(
       services.leasePool,
     );
     if (result.status === "git") {
-      if (services.flags.closing) {
+      if (services.flags.finalizesCut) {
         await releaseCheckpoint(
           services.gitRunnerFor(result.checkpoint.repository),
           result.checkpoint,
@@ -228,7 +225,8 @@ export function agentEnd(
   if (!state?.turn) return Promise.resolve();
   const { turn } = state;
   // Read before the claim: a throw after it would leave the turn no finalize.
-  const leafId = typed.sessionManager.getLeafId();
+  // At shutdown the host's own exit entry is already the leaf.
+  const leafId = effectiveLeaf(typed.sessionManager);
   if (!turn.claim()) return Promise.resolve();
   return beginFinalizeTurn(services, typed, state, sessionId, turn, leafId);
 }

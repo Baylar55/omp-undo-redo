@@ -64,7 +64,7 @@ function navigationPorts(
   };
 }
 
-export function createNavigation(
+function createNavigation(
   ctx: AnyContext,
   sessionId: string,
   store: SessionHistoryStore | undefined,

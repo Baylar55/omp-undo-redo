@@ -29,8 +29,9 @@ type Scenario = {
   hang: (args: readonly string[]) => boolean;
   /** `launch`: from the start. `second-turn`: from a second turn's capture,
    *  which then never settles. `shutdown`: from the shutdown, after a second
-   *  turn's capture left a pending checkpoint for it to release. */
-  arm: "launch" | "second-turn" | "shutdown";
+   *  turn's capture left a pending checkpoint for it to release. `held`: the
+   *  same, with that turn held open, so the shutdown takes its final snapshot. */
+  arm: "launch" | "second-turn" | "shutdown" | "held";
   prepare?: (storeDir: string) => Promise<void>;
 };
 
@@ -84,9 +85,12 @@ async function shutdownWithHungGit({ hang, arm, prepare }: Scenario): Promise<vo
       // Not awaited: the capture never settles, and the turn waits on it.
       void pi.emit("before_agent_start", ctx);
       await reached.promise;
-    } else if (arm === "shutdown") {
+    } else if (arm === "shutdown" || arm === "held") {
       ctx.leaf = "leaf2";
       await pi.emit("before_agent_start", ctx);
+      if (arm === "held") {
+        await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+      }
       armed = true;
     }
 
@@ -138,5 +142,9 @@ describe("session_shutdown budget", () => {
 
   it("removes every index lease inside the host cap while all shutdown git hangs", async () => {
     await shutdownWithHungGit({ arm: "shutdown", hang: () => true });
+  }, 30_000);
+
+  it("cleans up inside the host cap while a held turn's final snapshot hangs", async () => {
+    await shutdownWithHungGit({ arm: "held", hang: (args) => args.includes("add") });
   }, 30_000);
 });

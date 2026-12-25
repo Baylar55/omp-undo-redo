@@ -70,11 +70,9 @@ export function registerEvents(
   // Pi 0.80.4+: the run is over. Ends the turn its last `agent_end` held; a
   // no-op otherwise. Pi aborts and waits for it before `session_shutdown`
   // (quit, switch, fork), so the turn is recorded before shutdown.
-  // ponytail: older Pi never emits it; the next prompt, command or navigation
-  // ends the held turn, but quitting first loses it (shutdown sets `closing`,
-  // and the finalize then releases the checkpoint). Settling inside shutdown
-  // needs room in its 1.5 s budget for the after-snapshot.
+  // Older Pi never emits it; the next prompt, command or navigation ends the
+  // held turn, or else the shutdown does.
   onPiOnly("agent_settled", settle);
 
-  pi.on("session_shutdown", (event) => registry.shutdown(leavesSessionOnShutdown(event)));
+  pi.on("session_shutdown", (event, ctx) => registry.shutdown(ctx, leavesSessionOnShutdown(event)));
 }

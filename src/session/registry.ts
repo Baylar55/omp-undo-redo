@@ -61,7 +61,7 @@ export type SessionRegistry = {
   agentEnd(typed: AnyContext, willContinue?: boolean): Promise<void>;
   settleContinuation(typed: AnyContext): Promise<void>;
   /** `leftSession`: a committed `/new`, `/resume` or fork (Pi), which clears redo. */
-  shutdown(leftSession?: boolean): Promise<void>;
+  shutdown(typed: AnyContext, leftSession?: boolean): Promise<void>;
 };
 
 /** Every session of this extension copy: session lifecycle events, switching
@@ -343,8 +343,11 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     await ensureNavigation(services, typed);
   }
 
-  function shutdown(leftSession = false): Promise<void> {
+  function shutdown(typed: AnyContext, leftSession = false): Promise<void> {
     if (shutdownPromise) return shutdownPromise;
+    // The continuation a held turn waits for never starts now. Synchronous up
+    // to its registered finalize, which the drain below waits on.
+    void settleContinuation(services, typed);
     // Captured before the detach below. Pi replaces this copy on `/new`,
     // `/resume` and fork; like OMP's `adoptSwitchedSession`, the session left
     // loses its redo. Pi's copy serves one session, so this is that session's.
@@ -355,12 +358,7 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const leftNavigations = leftSession ? navigations() : [];
     services.flags.closing = true;
     services.flags.pendingNavigationSourceSessionId = null;
-    const detachedNavigations = navigations();
-    const detachedPending = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
-    for (const s of sessions.values()) {
-      s.navigation = undefined;
-      s.initialization = undefined;
-    }
+    const unclaimed = [...sessions.values()].flatMap((s) => dropTurn(s) ?? []);
     shutdownPromise = (async () => {
       clearInterval(heartbeatTimer);
       clearInterval(retentionTimer);
@@ -368,10 +366,10 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       // and is lost only if the process exits first.
       const teardown = (async () => {
         try {
-          // First, and never cut short: `suspend` below empties a navigation
-          // outside its queue, and a suspended navigation never saves. An
-          // invalidation landing after it would be dropped, keeping the
-          // stored redo the user just left behind.
+          // First, and never cut short: `drainState` below suspends every
+          // navigation outside its queue, and a suspended navigation never
+          // saves. An invalidation landing after it would be dropped, keeping
+          // the stored redo the user just left behind.
           await Promise.allSettled(
             leftNavigations.map((navigation) => navigation.invalidateRedo()),
           );
@@ -381,12 +379,12 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
             services.leasePool.releaseAll({ inUse: false }),
             services.runtimeStore.shutdown(),
           ]);
-          await suspendDetached(detachedNavigations, detachedPending);
-          // Turn work only, never gcs or sweeps. A capture or finalize still
-          // running after this releases its own checkpoint on completion
-          // (closing is set); the boot sweep reclaims an index it leaves behind.
+          // Turn work only, never gcs or sweeps. The navigations stay attached
+          // meanwhile: a finalize done by then records its turn, so the next
+          // process can undo its files.
           await timedOutAfter(
             Promise.allSettled([
+              ...unclaimed.map((checkpoint) => releasePending(services, checkpoint)),
               ...services.activeOperations,
               ...[...sessions.values()].flatMap((s) =>
                 s.finalize === undefined ? [] : [s.finalize],
@@ -394,6 +392,10 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
             ]),
             SHUTDOWN_TURN_DRAIN_MS,
           );
+          // A finalize still running releases its own checkpoint on completion,
+          // as does a capture (closing is set); the boot sweep reclaims an
+          // index one leaves behind.
+          services.flags.finalizesCut = true;
           await services.leasePool.releaseAll();
           await drainState();
           await services.ownerRegistry.shutdown();

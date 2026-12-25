@@ -105,7 +105,12 @@ export type ExtensionServices = {
    *  cannot collide. Never pruned: a re-resumed session is not notified again. */
   notifiedSessionReasons: Set<string>;
   flags: {
+    /** Shutdown began: nothing new starts. A turn already finalizing may still
+     *  record until `finalizesCut`. */
     closing: boolean;
+    /** Shutdown stopped waiting for finalizes and suspends the navigations: one
+     *  that completes now releases its checkpoint. */
+    finalizesCut: boolean;
     /** OMP binds a separate copy of this extension to every in-process
      *  subagent session (`ctx.agent.kind === "sub"`); see `isMainSession`. */
     servesMainSession: boolean;
@@ -178,6 +183,7 @@ export function createServices(deps: OmpUndoRedoDependencies): ExtensionServices
     notifiedSessionReasons: new Set(),
     flags: {
       closing: false,
+      finalizesCut: false,
       servesMainSession: false,
       servesSubagent: false,
       run: "idle",

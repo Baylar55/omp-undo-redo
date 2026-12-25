@@ -184,6 +184,11 @@ until its result is handled; after a user interrupt it does not, and the turn en
 user's edits while it is held land in the after-snapshot with the job's: the two cannot be told
 apart, and ending the turn at the reply would leave the job's edits in no turn.
 
+Shutdown ends a turn still `held`, then waits up to 1 s for the turns still finalizing. One recorded
+by then keeps its file undo after a restart; a later one releases its checkpoint. OMP stops waiting
+for the shutdown handler after 2 s, and the releases that follow need the rest. A turn whose run is
+still `open` is dropped: OMP stops the agent only after the handler, so its files may still change.
+
 `Turn`'s methods and `agentEnd` (`session/turn-end.ts`) are never `async`: ending the run, claiming
 the turn and registering its finalize are one step an `await` must not split. `npm run lint`
 enforces this (`eslint.config.mjs`: the `synchronous(...)` entries).
@@ -233,6 +238,7 @@ session-only.
 | Each tool call, for the turn's before-snapshot                                            | 25 s per tool call | The tool runs; the snapshot is discarded and the turn is recorded session-only, so `/undo` moves the conversation back and says files were not restored. |
 | Prompt start (`before_agent_start`), for a running `/undo` or `/redo`                     | 25 s               | The turn starts, but its before-snapshot, and with it the turn's tool calls, still wait for the command.                                                 |
 | Turn end (`agent_end`), for the after-snapshot and history write                          | 25 s               | They finish in the background.                                                                                                                           |
+| Shutdown (`session_shutdown`), for unfinished after-snapshots and history writes          | 1 s                | After a restart, `/undo` moves the conversation back over those turns but cannot restore their files.                                                    |
 
 A before-snapshot never starts while an undo or redo runs in any session of the process: it would
 record half-restored files as the pre-turn state. A run with no prompt of its own holds only its

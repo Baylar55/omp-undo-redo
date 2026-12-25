@@ -1554,6 +1554,110 @@ describe("extension lifecycle cleanup", () => {
     }
   });
 
+  describe("quitting before a turn is recorded", () => {
+    const entries: TestEntry[] = [
+      { id: "prompt", parentId: null, type: "message", message: { role: "user" } },
+      { id: "response", parentId: "prompt", type: "message", message: { role: "assistant" } },
+      { id: "exit", parentId: "response", type: "custom", customType: "session_exit" },
+    ];
+    const at = (ctx: TestContext, leaf: string) => {
+      const index = entries.findIndex((entry) => entry.id === leaf);
+      ctx.leaf = leaf;
+      ctx.branch = ctx.entries = entries.slice(0, index + 1);
+    };
+
+    /** One turn up to its last edit. Its final snapshot waits for `release`;
+     *  `snapshotting` settles once it does. */
+    async function unrecordedTurn(cwd: string, sessionId: string) {
+      const snapshotting = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let edited = false;
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, {
+        gitRunnerFactory: (runnerCwd, env) => {
+          const inner = createGitRunner(runnerCwd, { env });
+          const slowed: GitRunner = async (args, options) => {
+            if (edited && args.includes("write-tree")) {
+              snapshotting.resolve();
+              await gate.promise;
+            }
+            return inner(args, options);
+          };
+          slowed.cwd = runnerCwd;
+          if (env) slowed.env = env;
+          return slowed;
+        },
+      });
+      const ctx = context(cwd, sessionId);
+      at(ctx, "prompt");
+      await pi.emit("session_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      await pi.emit("agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "changed\n");
+      edited = true;
+      at(ctx, "response");
+      return { pi, ctx, snapshotting: snapshotting.promise, release: gate.resolve };
+    }
+
+    it.each(["during its final snapshot", "while a background job holds it open"])(
+      "keeps file undo and redo for a turn the user quits %s",
+      async (when) => {
+        const cwd = await makeRepository();
+        try {
+          const { pi, ctx, snapshotting, release } = await unrecordedTurn(cwd, "quit-early");
+          let ended: Promise<void> | undefined;
+          if (when === "during its final snapshot") {
+            ended = pi.emit("agent_end", ctx);
+            await snapshotting;
+          } else {
+            await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+          }
+          // OMP appends its exit entry before it tells extensions.
+          at(ctx, "exit");
+          const shutdown = pi.emit("session_shutdown", ctx);
+          release();
+          await Promise.all([shutdown, ended]);
+
+          const again = new FakeExtensionApi();
+          ompUndoRedo(again as never);
+          const resumed = context(cwd, "quit-early");
+          at(resumed, "exit");
+          resumed.sessionManager.getEntry = (id) => entries.find((entry) => entry.id === id);
+          resumed.navigateTree = async (targetId) => {
+            at(resumed, targetId);
+            return { cancelled: false };
+          };
+          await again.emit("session_start", resumed);
+          await again.runCommand("undo", resumed);
+          expect(resumed.leaf).toBe("prompt");
+          expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("base\n");
+          await again.runCommand("redo", resumed);
+          expect(resumed.leaf).toBe("response");
+          expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("changed\n");
+          await again.emit("session_shutdown", resumed);
+        } finally {
+          await rmRetry(cwd);
+        }
+      },
+    );
+
+    it("leaves no snapshot of a turn whose final snapshot outlasts the shutdown", async () => {
+      const cwd = await makeRepository();
+      try {
+        const { pi, ctx, snapshotting, release } = await unrecordedTurn(cwd, "quit-slow");
+        const ended = pi.emit("agent_end", ctx);
+        await snapshotting;
+        await pi.emit("session_shutdown", ctx);
+        expect(await privateRefs(cwd)).toHaveLength(1);
+        release();
+        await ended;
+        expect(await privateRefs(cwd)).toEqual([]);
+      } finally {
+        await rmRetry(cwd);
+      }
+    });
+  });
+
   it("retains resumable history for every in-memory session and repository", async () => {
     const first = await makeRepository();
     const second = await makeRepository();
