@@ -249,7 +249,7 @@ export async function pathsOutsideSnapshots(
           if (commit === sourceHash && pinnedFiles.has(path)) sourceEntries.set(path, entry);
           if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
             if (path.includes("\uFFFD")) undecodable ??= path;
-            keptEntries[side]!.set(path, entry);
+            keptEntries[side].set(path, entry);
           }
         }
       },
@@ -464,16 +464,16 @@ function headerPath(field: string): string | null {
     const bytes: number[] = [];
     for (let index = 0; index < quoted.length; index += 1) {
       if (quoted[index] !== 0x5c) {
-        bytes.push(quoted[index]!);
+        bytes.push(quoted[index]);
         continue;
       }
       index += 1;
-      const escape = String.fromCharCode(quoted[index]!);
+      const escape = String.fromCharCode(quoted[index]);
       if (escape >= "0" && escape <= "7") {
         bytes.push(parseInt(quoted.toString("latin1", index, index + 3), 8));
         index += 2;
       } else {
-        bytes.push(C_ESCAPES[escape] ?? quoted[index]!);
+        bytes.push(C_ESCAPES[escape] ?? quoted[index]);
       }
     }
     name = Buffer.from(bytes).toString("utf8");

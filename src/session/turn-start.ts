@@ -1,6 +1,6 @@
 import type { AnyContext } from "../host-contract.js";
 import { timedOutAfter, track } from "../infra/async.js";
-import { debugLog, reportFailure } from "../infra/debug-log.js";
+import { logFailure, reportFailure } from "../infra/debug-log.js";
 import { prepareBeforeTurn } from "../snapshot/capture.js";
 import { releasePendingCheckpoint } from "../snapshot/checkpoint-refs.js";
 import { runCaptureGc } from "../store/maintenance/gc.js";
@@ -51,10 +51,7 @@ function beginCapture(
   void track(async () => {
     try {
       const checkpoint = await task().catch((error: unknown): PendingTurnCheckpoint => {
-        debugLog({
-          event: "capture failed",
-          error: error instanceof Error ? (error.stack ?? error.message) : String(error),
-        });
+        logFailure("capture failed", error);
         return turn.boundaryOnly();
       });
       // Refused by a turn no `agent_end` ever claimed (two

@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../types.js";
 import { withRetry } from "../infra/async.js";
+import { logFailure } from "../infra/debug-log.js";
 import { canonicalCwd, pathInside } from "../infra/paths.js";
 import {
   SETUP_RETRY,
@@ -203,7 +204,8 @@ export async function ensurePrivateGitRepository(
     if (!ready) return null;
     await withRetry(() => updateExclude(gitDir, worktree, storeRoot), SETUP_RETRY);
     return { worktree, gitDir, commonDir: gitDir, storeDir: gitDir };
-  } catch {
+  } catch (error) {
+    logFailure("store-setup-failed", error);
     return null;
   }
 }

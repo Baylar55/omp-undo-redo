@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { GitRunner, SnapshotIndexLease } from "../types.js";
+import { logFailure } from "../infra/debug-log.js";
 import { invoke, invokeRecords } from "../infra/git-runner.js";
 import {
   inStore,
@@ -270,8 +271,8 @@ function addedPaths(raw: string): string[] | null {
   const fields = raw.split("\0");
   const paths: string[] = [];
   for (let i = 0; i + 1 < fields.length; i += 2) {
-    const status = fields[i]!;
-    const path = fields[i + 1]!;
+    const status = fields[i];
+    const path = fields[i + 1];
     if (GITIGNORE_PATH.test(path)) return null;
     if (status !== "M" && status !== "D") paths.push(path);
   }
@@ -502,12 +503,12 @@ async function addWorktree(
   for (const line of added.stderr.split(/\r?\n/)) {
     const noCommit = NO_COMMIT_ERROR.exec(line);
     if (noCommit) {
-      outside.nestedRepositories.push(noCommit[1]!);
+      outside.nestedRepositories.push(noCommit[1]);
       continue;
     }
     const unable = UNABLE_TO_INDEX_ERROR.exec(line);
     if (unable) {
-      const path = unable[1]!;
+      const path = unable[1];
       if (reasons.length === 0) {
         if (path !== outside.nestedRepositories.at(-1)) return null;
       } else {
@@ -570,7 +571,8 @@ export async function createSnapshotCommit(
       return { ...commit, snapshotIndexLease };
     }
     return commit;
-  } catch {
+  } catch (error) {
+    logFailure("snapshot-failed", error);
     return { reason: "snapshot_failed" };
   } finally {
     if (tempDirectory !== null) {
@@ -693,7 +695,8 @@ export async function createSnapshotCommitFromLease(
 
     if (!(await leaseBaselineCurrent(git, lease))) return { reason: "snapshot_failed" };
     return await createCommitForTree(git, treeHash, message, outside, rules, findMovedOut);
-  } catch {
+  } catch (error) {
+    logFailure("snapshot-failed", error);
     return { reason: "snapshot_failed" };
   } finally {
     await rm(normalizationPath, { force: true }).catch(() => undefined);

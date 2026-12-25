@@ -6,6 +6,7 @@ import type {
   GitCheckpoint,
   GitRepository,
   GitRunner,
+  ManualRestore,
   NavigationState,
   RestoreIntent,
 } from "../types.js";
@@ -19,7 +20,7 @@ type RestoreRecovery =
   /** Every file reached the target; `state` has the cursor moved to match. */
   | { outcome: "completed"; state: NavigationState }
   /** Files are neither at the source nor at the target. */
-  | { outcome: "partial"; storeDir: string; sourceHash: string; targetHash: string }
+  | ({ outcome: "partial" } & ManualRestore)
   /** Git could not tell: keep the intent for the next load. */
   | { outcome: "unknown" };
 
@@ -83,7 +84,7 @@ export async function settleInterruptedRestore(
   }).catch(() => ({ outcome: "unknown" as const }));
   if (recovery.outcome === "unknown") return state;
   if (recovery.outcome === "completed") {
-    ctx.ui?.notify?.(recoveryCompletedNotice(intent.direction), "info");
+    ctx.ui?.notify(recoveryCompletedNotice(intent.direction), "info");
     // Unsaved, the intent stays and the next load moves the cursor again.
     const saved = await store.save(recovery.state).then(
       () => true,
@@ -93,7 +94,7 @@ export async function settleInterruptedRestore(
     return recovery.state;
   }
   if (recovery.outcome === "partial") {
-    ctx.ui?.notify?.(recoveryPartialNotice(intent.direction, recovery), "warning");
+    ctx.ui?.notify(recoveryPartialNotice(intent.direction, recovery), "warning");
   }
   await store.clearRestoreIntent().catch(() => undefined);
   return state;

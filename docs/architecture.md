@@ -60,7 +60,7 @@ src/
 │   ├── async.ts                 withRetry, timedOutAfter, track
 │   ├── fs.ts                    pathExists, writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
 │   ├── paths.ts                 canonicalCwd, store/runtime root resolution, checkpointNamespace
-│   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG)
+│   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG), logFailure, reportFailure
 │   ├── git-parse.ts             parseRefLines, parseTreeChanges
 │   └── git-runner.ts            createGitRunner (spawn, timeouts, env sanitizing, Windows), invoke, invokeRecords, run
 │

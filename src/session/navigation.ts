@@ -17,6 +17,7 @@ import { checkpointRefsIntact, releaseCheckpoints } from "../snapshot/checkpoint
 import { applyCheckpoint } from "../snapshot/restore.js";
 import type { CheckpointApplyResult } from "../snapshot/restore.js";
 import { landsOnParent } from "../host-contract.js";
+import { logFailure } from "../infra/debug-log.js";
 
 type ExpectedTreeNavigation = {
   /** Every leaf the host may land on for this target. */
@@ -90,7 +91,10 @@ export class SessionNavigation {
     if (this.isSuspended) return false;
     return this.stateChanged(this.snapshot()).then(
       () => true,
-      () => false,
+      (error: unknown) => {
+        logFailure("history-save-failed", error);
+        return false;
+      },
     );
   }
 
@@ -318,11 +322,9 @@ export class SessionNavigation {
     await this.intents.clear().catch(() => undefined);
   }
 
-  private restoredResult(applied: {
-    restoredFiles: string[];
-    nestedRepositories: string[];
-    unreadableFiles: string[];
-  }): NavigationResult {
+  private restoredResult(
+    applied: Extract<CheckpointApplyResult, { status: "applied" }>,
+  ): NavigationResult {
     const { restoredFiles, nestedRepositories, unreadableFiles } = applied;
     return nestedRepositories.length > 0 || unreadableFiles.length > 0
       ? { status: "moved", files: "partial", restoredFiles, nestedRepositories, unreadableFiles }

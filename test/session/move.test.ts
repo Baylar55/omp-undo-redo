@@ -84,7 +84,7 @@ async function startSession(
     const entry = from === null ? undefined : entries.get(from);
     return entry ? [...branch(entry.parentId), entry] : [];
   };
-  ctx.sessionManager.getBranch = branch as () => TestEntry[];
+  ctx.sessionManager.getBranch = branch;
   ctx.sessionManager.getEntry = (entryId) => entries.get(entryId);
   ctx.navigateTree = async (target) => {
     ctx.leaf = target;

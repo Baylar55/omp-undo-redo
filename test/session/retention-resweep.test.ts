@@ -59,7 +59,7 @@ describe("periodic retention re-sweep", () => {
       // Long-lived process: its boot sweep and per-store expiry are done and cached.
       const longLivedApi = new FakeExtensionApi();
       ompUndoRedo(longLivedApi as never);
-      const longLived = created[0]!;
+      const longLived = created[0];
       const liveCtx = context(cwd, "resweep-live");
       await longLivedApi.emit("session_start", liveCtx);
       await longLived.privateRetentionSweep;

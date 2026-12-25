@@ -77,7 +77,7 @@ export function startBootHousekeeping(services: ExtensionServices): Promise<void
   const t = setTimeout(() => {
     void sweepOrphanTempIndexes().catch(() => undefined);
   }, 2_000);
-  t.unref?.();
+  t.unref();
   return services.bootEviction;
 }
 

@@ -30,7 +30,7 @@ export async function timedOutAfter(promise: Promise<unknown>, ms: number): Prom
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<boolean>((resolve) => {
     timer = setTimeout(() => resolve(true), Math.max(1, ms));
-    timer.unref?.();
+    timer.unref();
   });
   try {
     return await Promise.race([promise.then(() => false), timeout]);

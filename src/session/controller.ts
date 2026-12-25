@@ -171,7 +171,7 @@ export function notifySessionOnly(
   sessionId: string,
   reason: FileCheckpointUnavailableReason,
 ): void {
-  if (!ctx.ui?.notify) return;
+  if (!ctx.ui) return;
   const key = `${sessionId}\0${reason}`;
   if (services.notifiedSessionReasons.has(key)) return;
   services.notifiedSessionReasons.add(key);
@@ -266,16 +266,12 @@ export async function initializeNavigation(
     if (loadResult?.status === "loaded") {
       restored = loadResult.state;
     } else if (loadResult?.status === "expired") {
-      if (ctx.ui?.notify) {
-        ctx.ui.notify(HISTORY_EXPIRED_NOTICE, "warning");
-      }
+      ctx.ui?.notify(HISTORY_EXPIRED_NOTICE, "warning");
     } else if (loadResult?.status === "unavailable" && loadResult.reason !== "missing") {
-      if (ctx.ui?.notify) {
-        ctx.ui.notify(
-          loadResult.reason === "other_worktree" ? HISTORY_MOVED_NOTICE : HISTORY_UNLOADABLE_NOTICE,
-          "warning",
-        );
-      }
+      ctx.ui?.notify(
+        loadResult.reason === "other_worktree" ? HISTORY_MOVED_NOTICE : HISTORY_UNLOADABLE_NOTICE,
+        "warning",
+      );
     }
     let navigationState = restored ?? reconstructSessionHistory(ctx.sessionManager, leafId);
     // ponytail: without loaded history (expired, unusable, missing) the intent

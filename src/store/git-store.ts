@@ -10,7 +10,7 @@ import { pathInside, runtimeRootDirectory, storeRootDirectory } from "../infra/p
 import { withRetry } from "../infra/async.js";
 import { HELD_OPEN_RETRY, heldOpen } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
-import { debugLog } from "../infra/debug-log.js";
+import { debugLog, logFailure } from "../infra/debug-log.js";
 import {
   privateRepositoryPath,
   ensureReposDirectory,
@@ -136,7 +136,8 @@ export async function ensureGitSnapshotStore(
       },
     );
     return ready ? storeDir : null;
-  } catch {
+  } catch (error) {
+    logFailure("store-setup-failed", error);
     return null;
   }
 }

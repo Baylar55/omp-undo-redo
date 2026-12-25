@@ -12,6 +12,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - Sending an aborted prompt again no longer re-hashes the whole workspace.
 - Startup no longer runs a git process for each snapshot store used in the last 24 hours.
 - Help links in messages open the troubleshooting guide of the installed version instead of the one on `main`.
+- With `OMP_UNDO_REDO_DEBUG=1`, `debug.log` also names the error behind a snapshot, a store setup, or a history load or save that failed.
 
 ### Fixed
 

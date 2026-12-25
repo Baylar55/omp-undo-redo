@@ -17,5 +17,5 @@ export default function ompUndoRedo(pi: ExtensionAPI, deps: OmpUndoRedoDependenc
       void startBootHousekeeping(services);
     }
   }, BOOT_HOUSEKEEPING_FALLBACK_MS);
-  bootFallback.unref?.();
+  bootFallback.unref();
 }

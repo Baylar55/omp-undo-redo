@@ -97,7 +97,7 @@ describe("pinStoreObjects", () => {
       .map((line) => line.slice(0, 40))
       .sort();
     expect(expected).toHaveLength(6); // commit, root tree, dir tree, 3 blobs
-    expect(await packedObjects(keeps[0]!.replace(/\.keep$/, ".idx"))).toEqual(expected);
+    expect(await packedObjects(keeps[0].replace(/\.keep$/, ".idx"))).toEqual(expected);
   });
 
   it("keeps the previous pins and writes no pack when rev-list fails after listing", async () => {
@@ -162,7 +162,7 @@ describe("pinBorrowedObjects", () => {
 
       const staged = (await git(cwd, ["ls-files", "-s"]))
         .split("\n")
-        .map((line) => line.split(" ")[1]!);
+        .map((line) => line.split(" ")[1]);
       expect(staged).toHaveLength(4);
       // Without the alternates env only the store's own objects are visible.
       const storeOnly = createGitRunner(tmpdir(), { env: { GIT_DIR: repository.storeDir } });

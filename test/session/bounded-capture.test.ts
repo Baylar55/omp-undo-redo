@@ -1060,11 +1060,8 @@ describe("bounded capture lifecycle", () => {
         type: "message",
         message: { role: id.startsWith("p") ? "user" : "assistant" },
       }));
-      ctx.sessionManager.getBranch = ((fromId = ctx.leaf) =>
-        entries.slice(
-          0,
-          entries.findIndex((entry) => entry.id === fromId) + 1,
-        )) as () => TestEntry[];
+      ctx.sessionManager.getBranch = (fromId = ctx.leaf) =>
+        entries.slice(0, entries.findIndex((entry) => entry.id === fromId) + 1);
       ctx.sessionManager.getEntry = (id) => entries.find((entry) => entry.id === id);
       const undone: string[] = [];
       ctx.navigateTree = async (targetId) => {

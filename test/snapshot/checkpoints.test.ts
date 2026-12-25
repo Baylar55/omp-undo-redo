@@ -762,7 +762,7 @@ describe("history-safe Git checkpoints", () => {
             [folder, "tracked.txt"].sort(),
           );
           expect((await readdir(join(cwd, folder))).sort()).toEqual([...files].sort());
-          expect(await readFile(join(cwd, folder, files[899]!), "utf8")).toBe(`${files[899]}\n`);
+          expect(await readFile(join(cwd, folder, files[899]), "utf8")).toBe(`${files[899]}\n`);
         }
       } finally {
         await rm(cwd, { recursive: true, force: true });
@@ -3669,18 +3669,19 @@ describe("pathsOutsideSnapshots", () => {
   // Git's answers as the runner hands them over: decoded text, a byte that
   // is not UTF-8 already turned into U+FFFD.
   const objectId = "a".repeat(40);
-  const fakeGit = (trees: Record<string, string[]>): GitRunner =>
-    (async (args: string[]) => {
+  const fakeGit =
+    (trees: Record<string, string[]>): GitRunner =>
+    async (args: string[]) => {
       if (args[0] === "cat-file") {
         const marker = args[2] === "T" ? "Unreadable directory outside snapshot: locked/" : "";
         return { stdout: `tree x\n\nsnapshot\n\n${marker}`, stderr: "", code: 0 };
       }
       if (args[0] === "ls-tree") {
-        const entries = trees[args.at(-1)!]!.map((path) => `100644 blob ${objectId}\t${path}\0`);
+        const entries = trees[args.at(-1)!].map((path) => `100644 blob ${objectId}\t${path}\0`);
         return { stdout: entries.join(""), stderr: "", code: 0 };
       }
       throw new Error(`unexpected git ${args.join(" ")}`);
-    }) as GitRunner;
+    };
 
   it("pins an unopened folder and its own path, and refuses only a pin that is not UTF-8", async () => {
     const pins = async (source: string[]) =>

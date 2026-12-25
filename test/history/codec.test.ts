@@ -67,7 +67,7 @@ describe("history codec", () => {
     const ids = ["p1", "r1", "p2", "r2"];
     const entries = ids.map((id, index) => ({
       id,
-      parentId: index === 0 ? null : ids[index - 1]!,
+      parentId: index === 0 ? null : ids[index - 1],
       type: "message",
       message: { role: id.startsWith("p") ? "user" : "assistant" },
     }));

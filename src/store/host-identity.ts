@@ -44,12 +44,14 @@ function hostIdentityPath(options: HostIdentityOptions): string {
   return join(env.XDG_STATE_HOME ?? join(home, ".local", "state"), "omp-undo-redo", "host-id");
 }
 
-async function readValidUuid(path: string): Promise<string | null | "unreadable"> {
+/** The UUID `path` holds; null when there is no such file, undefined when it
+ *  cannot be read or holds anything else. */
+async function readValidUuid(path: string): Promise<string | null | undefined> {
   try {
     const value = (await readFile(path, "utf8")).trim();
-    return isCanonicalUuid(value) ? value : "unreadable";
+    return isCanonicalUuid(value) ? value : undefined;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
 }
 
@@ -58,16 +60,14 @@ export async function resolvePersistentHostId(
 ): Promise<HostIdentity> {
   const path = hostIdentityPath(options);
   const existing = await readValidUuid(path);
-  if (existing === "unreadable") return { id: null, persistent: false };
-  if (existing) return { id: existing, persistent: true };
+  if (existing === undefined) return { id: null, persistent: false };
+  if (existing !== null) return { id: existing, persistent: true };
   const id = (options.randomId ?? randomUUID)();
   if (!isCanonicalUuid(id)) return { id: null, persistent: false };
   const temporary = `${path}.${randomUUID()}.tmp`;
   const adoptWinner = async (): Promise<HostIdentity> => {
     const winner = await readValidUuid(path);
-    return winner && winner !== "unreadable"
-      ? { id: winner, persistent: true }
-      : { id: null, persistent: false };
+    return winner ? { id: winner, persistent: true } : { id: null, persistent: false };
   };
   try {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });

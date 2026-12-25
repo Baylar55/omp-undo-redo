@@ -203,7 +203,7 @@ export interface NavigationState {
  *  between leaves a record the next load settles. Names the checkpoint by
  *  its refs and hashes. */
 export interface RestoreIntent {
-  direction: "undo" | "redo";
+  direction: ActionId;
   beforeRef: string;
   beforeHash: string;
   afterRef: string;
@@ -253,7 +253,7 @@ export type HistoryLoadResult =
   | { status: "expired" }
   /** `other_worktree`: all of the session's stored turns were made in other
    *  linked worktrees, and stay stored for those. */
-  | { status: "unavailable"; reason?: "missing" | "unusable" | "other_worktree" };
+  | { status: "unavailable"; reason: "missing" | "unusable" | "other_worktree" };
 
 export type PendingTurnCheckpoint = PendingGitCheckpoint | PendingSessionCheckpoint;
 

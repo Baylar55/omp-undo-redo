@@ -58,7 +58,7 @@ export async function runNavigation(
       break;
     default: {
       // Compile error when NavigationResult gains a status.
-      const _exhaustive: never = outcome;
+      outcome satisfies never;
       ctx.ui.notify(verbs.unexpected, "error");
       break;
     }

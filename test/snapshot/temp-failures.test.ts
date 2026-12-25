@@ -146,10 +146,15 @@ describe("temp-directory failure resilience", () => {
       await pi.emit("session_start", ctx);
 
       mockState.failMkdtempPrefix = "omp-undo-redo-index-";
+      vi.stubEnv("OMP_UNDO_REDO_DEBUG", "1");
 
       await expect(pi.emit("before_agent_start", ctx)).resolves.toBeUndefined();
 
       mockState.failMkdtempPrefix = null;
+      // No git command records this failure, and the warning only says it failed.
+      const log = await readFile(join(process.env.OMP_UNDO_REDO_STORE_DIR!, "debug.log"), "utf8");
+      expect(log).toMatch(/"event":"snapshot-failed",.*Simulated mkdtemp failure/);
+      vi.unstubAllEnvs();
 
       await writeFile(join(cwd, "tracked.txt"), "changed\n");
       ctx.leaf = "turn-1";
@@ -177,6 +182,7 @@ describe("temp-directory failure resilience", () => {
         "Redid the session turn, but files were not restored because the file snapshot before this turn failed or was still running when the turn started.",
       );
     } finally {
+      vi.unstubAllEnvs();
       await rmRetry(cwd);
     }
   });

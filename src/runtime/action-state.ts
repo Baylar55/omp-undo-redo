@@ -236,7 +236,7 @@ export class RuntimeActionStateStore {
       clearInterval(heartbeat);
       if (shared.heartbeat === heartbeat) shared.heartbeat = undefined;
     }, RUNTIME_HEARTBEAT_MS);
-    heartbeat.unref?.();
+    heartbeat.unref();
     shared.heartbeat = heartbeat;
   }
 
@@ -283,7 +283,7 @@ export class RuntimeActionStateStore {
     const timer = setTimeout(() => {
       void this.reapStaleRuntimes().catch(() => undefined);
     }, 2_000);
-    timer.unref?.();
+    timer.unref();
   }
 
   private async reapStaleRuntimes(): Promise<void> {

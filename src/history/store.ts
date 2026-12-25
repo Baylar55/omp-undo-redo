@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { withRetry } from "../infra/async.js";
+import { logFailure } from "../infra/debug-log.js";
 import { HELD_OPEN_RETRY, heldOpen, pathExists, writeJsonAtomic } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "../store/git-store.js";
@@ -101,6 +102,7 @@ export class SessionHistoryStore {
         }
         return { status: "unavailable", reason: "missing" };
       }
+      logFailure("history-load-failed", error);
       this.frozen = true;
       return { status: "unavailable", reason: "unusable" };
     }
@@ -162,6 +164,7 @@ export class SessionHistoryStore {
       await this.refreshStoredTimestamp(parsed).catch(() => undefined);
       return { status: "loaded", state };
     } catch (error) {
+      logFailure("history-load-failed", error);
       // A file deleted mid-load is missing, malformed JSON is corrupt; any
       // other failure (EMFILE, EBUSY, ...) may pass, so keep the file intact.
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") {

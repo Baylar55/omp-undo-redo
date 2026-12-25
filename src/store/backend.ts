@@ -1,3 +1,4 @@
+import { logFailure } from "../infra/debug-log.js";
 import { createGitRunner } from "../infra/git-runner.js";
 import { ensurePrivateGitRepository, refusedPrivateWorkspace } from "./private-store.js";
 import type {
@@ -47,7 +48,8 @@ function startStore(open: () => Promise<OpenedStore | null>): PrivateRepoEntry {
       entry.repository = opened.repository;
       entry.git = opened.git;
       return true;
-    } catch {
+    } catch (error) {
+      logFailure("store-setup-failed", error);
       return false;
     }
   })();

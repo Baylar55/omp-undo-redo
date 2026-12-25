@@ -106,14 +106,14 @@ describe("leaving a session", () => {
       const pool = created.at(-1)!.leasePool;
       const idle = [...pool["persistentSnapshotIndices"].values()];
       expect(idle).toHaveLength(1);
-      expect(existsSync(idle[0]!.directory)).toBe(true);
+      expect(existsSync(idle[0].directory)).toBe(true);
       // The heartbeat refreshes the idle index's folder. Backdated inside the
       // 24h sweep cutoff so a parallel worker's temp sweep cannot delete it.
       const stale = new Date(Date.now() - 60 * 60 * 1000);
-      await utimes(idle[0]!.directory, stale, stale);
+      await utimes(idle[0].directory, stale, stale);
       heartbeatTick();
       await vi.waitFor(async () => {
-        expect((await stat(idle[0]!.directory)).mtimeMs).toBeGreaterThan(stale.getTime());
+        expect((await stat(idle[0].directory)).mtimeMs).toBeGreaterThan(stale.getTime());
       });
 
       await pi.emit("session_before_switch", ctx);
@@ -125,7 +125,7 @@ describe("leaving a session", () => {
       expect(created.at(-1)!.sessions.has("left-a")).toBe(false);
       // Its pooled index is deleted now, not at shutdown.
       expect(pool["persistentSnapshotIndices"].size).toBe(0);
-      expect(existsSync(idle[0]!.directory)).toBe(false);
+      expect(existsSync(idle[0].directory)).toBe(false);
       // Its marker no longer claims this live pid: it ages by mtime alone.
       expect(await readFile(markerA, "utf8")).toBe("");
 
@@ -185,7 +185,7 @@ describe("entering a session", () => {
       let liveId = "enter-a";
       ctx.sessionManager.getSessionId = () => liveId;
       // Follows parent links like the host, so the bound matters.
-      ctx.sessionManager.getBranch = ((fromId?: string) => {
+      ctx.sessionManager.getBranch = (fromId?: string) => {
         const path: TestEntry[] = [];
         let current = ctx.entries.find((item) => item.id === (fromId ?? ctx.leaf));
         while (current) {
@@ -193,7 +193,7 @@ describe("entering a session", () => {
           current = ctx.entries.find((item) => item.id === current?.parentId);
         }
         return path;
-      }) as () => TestEntry[];
+      };
       ctx.navigateTree = async (targetId) => {
         ctx.leaf = targetId;
         return { cancelled: false };
