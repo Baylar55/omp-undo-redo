@@ -134,7 +134,8 @@ export class SessionNavigation {
     };
     try {
       return await this.navigateTree(targetId);
-    } catch {
+    } catch (error) {
+      logFailure("navigate-tree-failed", error, { targetId });
       return { cancelled: true };
     } finally {
       this.expectedTreeNavigation = null;
@@ -315,7 +316,7 @@ export class SessionNavigation {
     const { beforeRef, beforeHash, afterRef, afterHash } = checkpoint;
     await this.intents
       .save({ direction, beforeRef, beforeHash, afterRef, afterHash })
-      .catch(() => undefined);
+      .catch((error: unknown) => logFailure("restore-intent-save-failed", error));
   }
 
   private async clearIntent(): Promise<void> {

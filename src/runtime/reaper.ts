@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Dirent } from "node:fs";
 import { renameWithRetry } from "../infra/fs.js";
-import { debugLog } from "../infra/debug-log.js";
+import { logFailure } from "../infra/debug-log.js";
 
 export const RUNTIME_SCHEMA = 1;
 
@@ -127,7 +127,7 @@ export async function reapStaleRuntimes(
       const claimed = await readFile(join(aside, "runtime.json"), "utf8").catch(() => null);
       if (claimed !== markerText) {
         await renameWithRetry(aside, dir).catch((error: unknown) =>
-          debugLog({ event: "runtime-dir-restore-failed", dir, aside, error: String(error) }),
+          logFailure("runtime-dir-restore-failed", error, { dir, aside }),
         );
         continue;
       }

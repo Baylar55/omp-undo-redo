@@ -4,6 +4,7 @@ import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
 import type { GitRepository, GitRunner, OwnershipMode } from "../types.js";
 import { timedOutAfter } from "../infra/async.js";
+import { logFailure } from "../infra/debug-log.js";
 import type { RefSpec } from "../infra/git-parse.js";
 import { renameWithRetry, writeExclusive } from "../infra/fs.js";
 import { deleteRefsBatched, listRefs, markGcPending } from "./refs.js";
@@ -198,7 +199,8 @@ async function publishLease(
       return false;
     await renameWithRetry(temporary, finalPath);
     return true;
-  } catch {
+  } catch (error) {
+    logFailure("owner-lease-publish-failed", error, { path: finalPath });
     return false;
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined);

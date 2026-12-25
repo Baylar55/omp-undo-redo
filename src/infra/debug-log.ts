@@ -21,10 +21,13 @@ export function debugLog(entry: Record<string, unknown>): void {
   }
 }
 
-/** Logs `error`, stack included, where the user is told only what it led to. */
-export function logFailure(event: string, error: unknown): void {
+/** Logs `error`, stack included, where the user is told only what it led to.
+ *  `event` is kebab-case. `details`: what it happened to, as paths and names,
+ *  never file contents. */
+export function logFailure(event: string, error: unknown, details?: Record<string, unknown>): void {
   debugLog({
     event,
+    ...details,
     error: error instanceof Error ? (error.stack ?? error.message) : String(error),
   });
 }

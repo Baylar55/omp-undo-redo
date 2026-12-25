@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { AnyContext } from "../host-contract.js";
 import { expireGitSessionHistories } from "../history/retention.js";
 import { track } from "../infra/async.js";
+import { logFailure } from "../infra/debug-log.js";
 import { pathExists } from "../infra/fs.js";
 import { canonicalCwd, checkpointNamespace, storeRootDirectory } from "../infra/paths.js";
 import { evictStalePrivateRepos, storeSource } from "../store/maintenance/eviction.js";
@@ -123,7 +124,9 @@ export function expireRepository(
       // listed the refs before it: mark again, or nothing gcs them later.
       if (!ran && refsRemoved > 0) await markGcPending(repository.storeDir);
     }, services.housekeepingOperations);
-  })().catch(() => undefined);
+  })().catch((error: unknown) =>
+    logFailure("history-expiry-failed", error, { storeDir: repository.storeDir }),
+  );
   services.expirationPromises.set(key, expiration);
   return expiration;
 }
@@ -186,7 +189,7 @@ export function resweepRetention(services: ExtensionServices): Promise<void> {
     }
     if (services.flags.closing) return;
     await track(() => sweepPrivateRepoRetention(services), services.housekeepingOperations);
-  })().catch(() => undefined);
+  })().catch((error: unknown) => logFailure("retention-resweep-failed", error));
   services.privateRetentionSweep = sweep;
   return sweep;
 }

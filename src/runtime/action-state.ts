@@ -3,7 +3,7 @@ import { chmod, mkdir, readFile, rm, stat, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { renameWithRetry, writeFileAtomic } from "../infra/fs.js";
-import { debugLog } from "../infra/debug-log.js";
+import { debugLog, logFailure } from "../infra/debug-log.js";
 import type { ActionInvocationResult, NavigationState, RuntimeActionState } from "../types.js";
 import { runtimeRootDirectory, defaultRuntimeRoot, checkpointNamespace } from "../infra/paths.js";
 import {
@@ -96,7 +96,7 @@ async function touchOwnRuntimeDirectory(directory: string, runtimeId: string): P
     const now = new Date();
     await utimes(directory, now, now);
   } catch (error) {
-    debugLog({ event: "runtime-dir-heartbeat-failed", dir: directory, error: String(error) });
+    logFailure("runtime-dir-heartbeat-failed", error, { dir: directory });
   }
 }
 
@@ -209,7 +209,7 @@ export class RuntimeActionStateStore {
       // Runtime state is observational. Keep extension operations independent;
       // a directory this process did not install is not its to write or remove.
       shared.foreign = true;
-      debugLog({ event: "runtime-dir-failed", dir: this.runtimeDirectory, error: String(error) });
+      logFailure("runtime-dir-failed", error, { dir: this.runtimeDirectory });
       if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined);
     } finally {
       // Other processes' leftovers are reaped whether or not this one installed.

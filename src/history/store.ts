@@ -205,7 +205,11 @@ export class SessionHistoryStore {
       );
       await this.write(adopted, adopted.length - 1);
       return true;
-    } catch {
+    } catch (error) {
+      // A predecessor that stored no history is no failure.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        logFailure("history-adopt-failed", error);
+      }
       return false;
     }
   }

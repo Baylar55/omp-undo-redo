@@ -7,7 +7,7 @@ import { withRetry } from "../infra/async.js";
 import { HELD_OPEN_RETRY, heldOpen, renameWithRetry } from "../infra/fs.js";
 import type { TreeChange } from "../infra/git-parse.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
-import { debugLog } from "../infra/debug-log.js";
+import { debugLog, logFailure } from "../infra/debug-log.js";
 import { readTree } from "../store/git-store.js";
 import { autocrlfSetting, autocrlfOffConfig } from "./markers.js";
 import {
@@ -251,7 +251,7 @@ async function restoreEditedFiles(
       });
       if (await isBack()) continue;
     } catch (error) {
-      debugLog({ event: "restore-edited-file-failed", path, error: String(error) });
+      logFailure("restore-edited-file-failed", error, { path });
     }
     restored = false;
   }
@@ -297,7 +297,7 @@ async function restorePermissions(
       const stats = await lstat(file).catch(() => null);
       if (!stats?.isFile() || (stats.mode & 0o777) === mode) return;
       await chmod(file, mode).catch((error: unknown) =>
-        debugLog({ event: "restore-permissions-failed", path, error: String(error) }),
+        logFailure("restore-permissions-failed", error, { path }),
       );
     }),
   );
@@ -723,7 +723,7 @@ async function applyPatch(
     const editedPaths = new Set(edited);
     const unedited = changes.filter((change) => !editedPaths.has(change.path));
     await rollbackPartialApply(git, worktree, sourceHash, unedited, tempDirectory, config).catch(
-      (error: unknown) => debugLog({ event: "restore-rollback-failed", error: String(error) }),
+      (error: unknown) => logFailure("restore-rollback-failed", error),
     );
     const editsBack = await restoreEditedFiles(
       git,
@@ -739,7 +739,7 @@ async function applyPatch(
     const back = await invoke(git, [...checkArgs, patchPath], checkOptions);
     return editsBack && !back.error && back.code === 0 ? "failed" : await interrupted();
   } catch (error) {
-    debugLog({ event: "restore-failed", error: String(error) });
+    logFailure("restore-failed", error);
     // Nothing from `git apply` on can throw (`invoke` returns its errors; both
     // rollbacks and every `chmod` are caught), so an exception here means
     // nothing was written.

@@ -2,6 +2,7 @@ import { readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../../types.js";
+import { logFailure } from "../../infra/debug-log.js";
 import { pathExists } from "../../infra/fs.js";
 import { borrowsObjects, isPartialClone, storeEnv } from "../git-store.js";
 import { gcPendingPath } from "../refs.js";
@@ -138,8 +139,9 @@ async function runPrivateGc(
       { timeoutMs: PRIVATE_GC_TIMEOUT_MS, env: { GIT_NO_LAZY_FETCH: "1" } },
     );
     if (gc.code === 0 && !gc.error) await rm(claim, { force: true });
-  } catch {
+  } catch (error) {
     // Best-effort: a failed gc leaves more work for the next trigger.
+    logFailure("gc-failed", error, { storeDir: repository.storeDir });
   }
 }
 
@@ -183,8 +185,9 @@ export async function runCaptureGc(
       ],
       { timeoutMs: PRIVATE_GC_TIMEOUT_MS },
     );
-  } catch {
+  } catch (error) {
     // Best-effort, like `runPrivateGc`.
+    logFailure("gc-failed", error, { storeDir: repository.storeDir });
   }
 }
 

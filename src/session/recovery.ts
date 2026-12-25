@@ -1,5 +1,6 @@
 import type { AnyContext } from "../host-contract.js";
 import type { SessionHistoryStore } from "../history/store.js";
+import { logFailure } from "../infra/debug-log.js";
 import { applyCheckpoint } from "../snapshot/restore.js";
 import { ownedPathsInWorktree } from "../store/git-store.js";
 import type {
@@ -81,7 +82,10 @@ export async function settleInterruptedRestore(
       ownedPathsInWorktree(checkpoint.repository),
     );
     return status === "failed" ? null : status === "applied";
-  }).catch(() => ({ outcome: "unknown" as const }));
+  }).catch((error: unknown) => {
+    logFailure("restore-recovery-failed", error);
+    return { outcome: "unknown" as const };
+  });
   if (recovery.outcome === "unknown") return state;
   if (recovery.outcome === "completed") {
     ctx.ui?.notify(recoveryCompletedNotice(intent.direction), "info");

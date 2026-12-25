@@ -51,7 +51,7 @@ function beginCapture(
   void track(async () => {
     try {
       const checkpoint = await task().catch((error: unknown): PendingTurnCheckpoint => {
-        logFailure("capture failed", error);
+        logFailure("capture-failed", error);
         return turn.boundaryOnly();
       });
       // Refused by a turn no `agent_end` ever claimed (two
@@ -75,7 +75,7 @@ function beginCapture(
       // Reported, never rethrown: nobody awaits this, and an unhandled
       // rejection ends the host process. The checkpoint is not released here:
       // the turn may already hold it.
-      reportFailure("capture settle failed", error);
+      reportFailure("capture-settle-failed", error);
     } finally {
       resolve();
       if (state.capture === turn) state.capture = undefined;

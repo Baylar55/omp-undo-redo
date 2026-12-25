@@ -32,7 +32,11 @@ const statGate = vi.hoisted(() => ({ fail: new Set<string>() }));
 /** `writeFile` of a runtime marker rejects while set, as a full disk would. */
 const markerGate = vi.hoisted(() => ({ fail: false }));
 const debugLog = vi.hoisted(() => vi.fn());
-vi.mock("../../src/infra/debug-log.js", () => ({ debugLog }));
+vi.mock("../../src/infra/debug-log.js", () => ({
+  debugLog,
+  logFailure: (event: string, error: unknown, details?: Record<string, unknown>) =>
+    debugLog({ event, ...details, error }),
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof Fs>();
   return {

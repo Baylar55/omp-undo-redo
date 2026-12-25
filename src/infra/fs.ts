@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { withRetry } from "./async.js";
 import type { RetrySchedule } from "./async.js";
+import { logFailure } from "./debug-log.js";
 
 /** Whether `path` can be stat'ed: false for a missing one and for any error
  *  that hides it. */
@@ -49,7 +50,8 @@ export async function writeExclusive(path: string, contents: string): Promise<bo
     await handle.writeFile(contents, "utf8");
     await handle.close();
     return true;
-  } catch {
+  } catch (error) {
+    logFailure("exclusive-write-failed", error, { path });
     await handle?.close().catch(() => undefined);
     return false;
   }

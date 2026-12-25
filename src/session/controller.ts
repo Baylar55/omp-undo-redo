@@ -103,7 +103,7 @@ export function liveSessionId(services: ExtensionServices, ctx: AnyContext): str
     from !== undefined &&
     (from === services.flags.pendingNavigationSourceSessionId || services.leavingSessions.has(from))
   ) {
-    debugLog({ event: "continuation not adopted: session being left", from, sessionId });
+    debugLog({ event: "continuation-of-left-session-not-adopted", from, sessionId });
     return sessionId;
   }
   const state = from === undefined ? undefined : services.sessions.get(from);

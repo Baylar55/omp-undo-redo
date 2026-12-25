@@ -53,7 +53,7 @@ function beginFinalizeTurn(
   // Undo/redo wait on this; it stays registered across a deferred
   // continuation so the commands cannot slip in before the turn is recorded.
   // An error is only reported: the awaiting handlers rely on this never rejecting.
-  const tracked = work.catch((error: unknown) => reportFailure("finalize failed", error));
+  const tracked = work.catch((error: unknown) => reportFailure("finalize-failed", error));
   state.finalize = tracked;
   // A slow after-snapshot must not hold the handler past the host cap. The
   // early return is the same state as the deferred path above: the work
