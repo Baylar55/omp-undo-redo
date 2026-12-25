@@ -3101,6 +3101,33 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
+  it("restores files despite an inherited GIT_DIFF_OPTS", async () => {
+    // Regression: git lets it override `-U3`, and refuses to apply the hunks
+    // without context that `--unified=0` makes.
+    const { cwd, git, snap } = await makeRepo();
+    // The production runner: it owns what an inherited environment reaches git.
+    const restoring = createGitRunner(cwd, { env: snap.env });
+    const lines = (middle: string) => `one\ntwo\n${middle}\nfour\nfive\n`;
+    try {
+      await writeFile(join(cwd, "tracked.txt"), lines("three"));
+      await git(["add", "."]);
+      await git(["commit", "-qm", "base"]);
+      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "diff-opts", defaultPool));
+      await writeFile(join(cwd, "tracked.txt"), lines("turn"));
+      const after = completedCheckpoint(
+        await finishAfterTurn(snap, before, null, null, defaultPool),
+      );
+      vi.stubEnv("GIT_DIFF_OPTS", "--unified=0");
+      expect(await applyCheckpoint(restoring, after.afterHash, after.beforeHash)).toMatchObject({
+        status: "applied",
+      });
+      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(lines("three"));
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("reports a conflict instead of overwriting a re-indent under apply.ignoreWhitespace", async () => {
     // Regression: `apply.ignoreWhitespace=change` let the restore patch match
     // a line the user re-indented after the turn, and undo wrote the old

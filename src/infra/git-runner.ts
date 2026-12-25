@@ -78,7 +78,9 @@ let directGit: Promise<DirectGit | null> | undefined;
  *  its own magic (`:(top)`, `--literal-pathspecs`), which they would rewrite
  *  or reject. Plus the commit identity and dates: they would override the
  *  `-c user.*` identity snapshot commits pass (`tree.ts` `GIT_AUTHOR`), and an
- *  empty name or invalid date fails `commit-tree`. */
+ *  empty name or invalid date fails `commit-tree`. Plus `GIT_DIFF_OPTS`: it
+ *  overrides the `-U3` of the restore patch, and `git apply` refuses hunks
+ *  without context. */
 const STRIPPED_ENV: Record<string, true> = {
   GIT_ALTERNATE_OBJECT_DIRECTORIES: true,
   GIT_CONFIG: true,
@@ -103,6 +105,7 @@ const STRIPPED_ENV: Record<string, true> = {
   GIT_COMMITTER_NAME: true,
   GIT_COMMITTER_EMAIL: true,
   GIT_COMMITTER_DATE: true,
+  GIT_DIFF_OPTS: true,
 };
 
 /** On Windows `git` on PATH is usually a launcher that starts the real
