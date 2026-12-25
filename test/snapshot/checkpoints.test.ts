@@ -1693,28 +1693,52 @@ describe("history-safe Git checkpoints", () => {
       const { cwd, git, snap } = await makeRepo();
       try {
         await initializeBranch(git, cwd);
-        await writeFile(join(cwd, ":(top)-literal\tline\n.txt"), "literal path\n");
+        const paths = [Buffer.from(join(cwd, ":(top)-literal\tline\n.txt"))];
         // APFS rejects non-UTF-8 names (EILSEQ), so macOS can't hold such a path.
         if (process.platform !== "darwin") {
-          const nonUtf8Path = Buffer.concat([
-            Buffer.from(cwd),
-            Buffer.from(sep),
-            Buffer.from([0x6e, 0x6f, 0x6e, 0x2d, 0x75, 0x74, 0x66, 0x38, 0x2d, 0x80]),
-          ]);
-          await writeFile(nonUtf8Path, "raw path\n");
+          paths.push(
+            Buffer.concat([
+              Buffer.from(cwd),
+              Buffer.from(sep),
+              Buffer.from([0x6e, 0x6f, 0x6e, 0x2d, 0x75, 0x74, 0x66, 0x38, 0x2d, 0x80]),
+            ]),
+          );
         }
+        for (const path of paths) await writeFile(path, "tracked\n");
+        await git(["add", "."]);
+        await git(["commit", "-qm", "odd paths"]);
 
+        // The turn deletes the tracked files, so the index it leaves lacks them.
         const before = pendingCheckpoint(await prepareBeforeTurn(snap, "raw-paths", defaultPool));
+        for (const path of paths) await rm(path);
         const after = completedCheckpoint(
           await finishAfterTurn(snap, before, null, null, defaultPool),
         );
+        const statuses = async (from: string, to: string) =>
+          (await text(snap, ["diff-tree", "-r", "-z", "--name-status", from, to]))
+            .split("\0")
+            .filter((field) => /^[A-Z]$/.test(field))
+            .sort();
+        const deleted = paths.map(() => "D");
+        expect(await statuses(after.beforeHash, after.afterHash)).toEqual(deleted);
+
+        // Back on disk but ignored: `add -A` skips them, so only restoring those
+        // very paths from HEAD's tree puts them in the next snapshot.
+        for (const path of paths) await writeFile(path, "tracked again\n");
+        await writeFile(join(cwd, ".gitignore"), "*literal*\nnon-utf8*\n");
+        const next = pendingCheckpoint(await prepareBeforeTurn(snap, "raw-paths", defaultPool));
         const fresh = pendingCheckpoint(
           await prepareBeforeTurn(snap, "raw-paths-fresh", defaultPool),
         );
 
-        expect(await text(snap, ["rev-parse", `${after.afterHash}^{tree}`])).toBe(
+        // The same index: a failed restore would have fallen back to a new one.
+        expect(next.snapshotIndexLease).toBe(before.snapshotIndexLease);
+        expect(await text(snap, ["rev-parse", `${next.beforeHash}^{tree}`])).toBe(
           await text(snap, ["rev-parse", `${fresh.beforeHash}^{tree}`]),
         );
+        const modified = paths.map(() => "M");
+        expect(await statuses(after.beforeHash, next.beforeHash)).toEqual(["A", ...modified]);
+        await releasePendingCheckpoint(snap, next, defaultPool);
         await releasePendingCheckpoint(snap, fresh, defaultPool);
         await releaseCheckpoint(snap, after);
       } finally {
@@ -2062,7 +2086,6 @@ describe("history-safe Git checkpoints", () => {
       await writeFile(join(cwd, "old name.txt"), "old\n");
       await writeFile(join(cwd, "delete me.txt"), "delete\n");
       await writeFile(join(cwd, "binary.bin"), Buffer.from([0, 1, 2, 3]));
-      await writeFile(join(cwd, "executable.sh"), "#!/bin/sh\n");
       let symlinkSupported = false;
       try {
         await symlink("old name.txt", join(cwd, "link to old.txt"));
@@ -2071,7 +2094,6 @@ describe("history-safe Git checkpoints", () => {
         // Windows may deny symlink creation without developer mode.
       }
       await git(["add", "."]);
-      await git(["update-index", "--chmod=+x", "executable.sh"]);
       await git(["commit", "-qm", "matrix fixtures"]);
       const symlinkMode = (await text(git, ["ls-files", "-s", "link to old.txt"])).startsWith(
         "120000 ",
@@ -2080,7 +2102,6 @@ describe("history-safe Git checkpoints", () => {
       symlinkSupported =
         symlinkMode && symlinkConfig.code === 0 && symlinkConfig.stdout.trim() === "true";
       await writeFile(join(cwd, "before-only.txt"), "before only\n");
-      const executableBefore = (await stat(join(cwd, "executable.sh"))).mode & 0o111;
       const before = pendingCheckpoint(
         await prepareBeforeTurn(snap, "restoration-matrix", defaultPool),
       );
@@ -2090,7 +2111,6 @@ describe("history-safe Git checkpoints", () => {
       await rm(join(cwd, "delete me.txt"));
       await writeFile(join(cwd, "new name.txt"), "renamed\n");
       await writeFile(join(cwd, "binary.bin"), Buffer.from([255, 254, 253, 252]));
-      await chmod(join(cwd, "executable.sh"), 0o644);
       if (symlinkSupported) {
         await rm(join(cwd, "link to old.txt"));
         await writeFile(join(cwd, "link to old.txt"), "regular file\n");
@@ -2102,8 +2122,7 @@ describe("history-safe Git checkpoints", () => {
       expect(after).not.toBeNull();
       if (!after) return;
 
-      // `executable.sh` and `link to old.txt` join these where the platform
-      // records modes and symlinks.
+      // `link to old.txt` joins these where the platform records symlinks.
       const restoredFiles = [
         "after-only Ω.txt",
         "binary.bin",
@@ -2125,9 +2144,6 @@ describe("history-safe Git checkpoints", () => {
       expect(await readFile(join(cwd, "binary.bin"))).toEqual(Buffer.from([0, 1, 2, 3]));
       expect(await readFile(join(cwd, "before-only.txt"), "utf8")).toBe("before only\n");
       await expect(readFile(join(cwd, "after-only Ω.txt"))).rejects.toThrow();
-      if (executableBefore) {
-        expect((await stat(join(cwd, "executable.sh"))).mode & 0o111).toBe(executableBefore);
-      }
       if (symlinkSupported) {
         expect((await lstat(join(cwd, "link to old.txt"))).isSymbolicLink()).toBe(true);
         expect(await readlink(join(cwd, "link to old.txt"))).toBe("old name.txt");

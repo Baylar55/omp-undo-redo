@@ -782,20 +782,27 @@ describe("owner liveness", () => {
   it("reuses a persistent host ID and does not overwrite malformed state", async () => {
     const home = await mkdtemp(join(tmpdir(), "omp-host-test-"));
     // Empty env: test/setup.ts points XDG_STATE_HOME at a shared scratch dir.
-    const first = await resolvePersistentHostId({
-      platform: "linux",
-      env: {},
-      homeDirectory: home,
-      randomId: () => hostA,
-    });
-    const second = await resolvePersistentHostId({
-      platform: "linux",
-      env: {},
-      homeDirectory: home,
-      randomId: () => ownerA,
-    });
-    expect(first).toEqual({ id: hostA, persistent: true });
-    expect(second).toEqual(first);
+    const resolveId = (id: string) =>
+      resolvePersistentHostId({
+        platform: "linux",
+        env: {},
+        homeDirectory: home,
+        randomId: () => id,
+      });
+    const path = join(home, ".local", "state", "omp-undo-redo", "host-id");
+    try {
+      const first = await resolveId(hostA);
+      expect(first).toEqual({ id: hostA, persistent: true });
+      expect(await resolveId(ownerA)).toEqual(first);
+
+      // Replaced, the machine would lose the identity its stores and leases name.
+      const malformed = `${hostA} edited by hand\n`;
+      await writeFile(path, malformed);
+      expect(await resolveId(ownerA)).toEqual({ id: null, persistent: false });
+      expect(await readFile(path, "utf8")).toBe(malformed);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   it("binds Linux cleanup to both boot and PID namespace identity", async () => {

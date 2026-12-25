@@ -31,6 +31,7 @@ const { mockState, createdMockDirs } = vi.hoisted(() => {
     mockState: {
       failMkdtempPrefix: null as string | null,
       failRmForMockDirs: false,
+      failedRms: [] as string[],
     },
     createdMockDirs: new Set<string>(),
   };
@@ -54,6 +55,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       async (path: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) => {
         const pathStr = String(path);
         if (mockState.failRmForMockDirs && createdMockDirs.has(pathStr)) {
+          mockState.failedRms.push(pathStr);
           throw new Error(`Simulated rm failure for directory ${pathStr}`);
         }
         return actual.rm(path, options);
@@ -120,6 +122,7 @@ describe("temp-directory failure resilience", () => {
   beforeEach(() => {
     mockState.failMkdtempPrefix = null;
     mockState.failRmForMockDirs = false;
+    mockState.failedRms = [];
   });
 
   afterEach(async () => {
@@ -328,13 +331,16 @@ describe("temp-directory failure resilience", () => {
 
       await writeFile(join(cwd, "tracked.txt"), "changed\n");
 
+      // Without the index the before-snapshot kept, as after a shutdown took
+      // it: this snapshot then builds one of its own, and deletes it.
       const afterRes = await finishAfterTurn(
         gitRunner,
-        beforeRes.checkpoint,
+        { ...beforeRes.checkpoint, snapshotIndexLease: undefined },
         "leaf",
         "turn-1",
         defaultPool,
       );
+      expect(mockState.failedRms).toEqual([expect.stringContaining("omp-undo-redo-index-")]);
       expect(afterRes.status).toBe("git");
       if (afterRes.status !== "git") return;
       expect(await privateRefs(cwd)).toHaveLength(2);

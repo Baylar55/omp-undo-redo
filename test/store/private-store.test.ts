@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -9,11 +10,12 @@ import {
   realpath,
   rm,
   stat,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import {
@@ -108,8 +110,11 @@ describe("private per-workspace git repositories", () => {
       if (!repository) return;
 
       const canonical = await realpath(cwd);
-      const expected = privateRepositoryPath(storeRoot, cwd);
-      expect(resolve(repository.gitDir)).toBe(resolve(expected));
+      // Spelled out, not `privateRepositoryPath`: another formula would orphan
+      // every store of an earlier version.
+      const hash = createHash("sha256").update(canonical).digest("hex");
+      const expected = join(await realpath(storeRoot), "repos", `${hash}.git`);
+      expect(repository.gitDir).toBe(expected);
       expect(repository.worktree).toBe(canonical);
       expect(repository.commonDir).toBe(repository.gitDir);
 
@@ -391,9 +396,25 @@ describe("private per-workspace git repositories", () => {
     try {
       const gitDir = privateRepositoryPath(storeRoot, cwd);
       await abandonStore(gitDir, 60_000, () => gitInStore(cwd, gitDir, ["init", "-q"]));
-      await writeFile(join(gitDir, "config.lock"), "");
 
-      expect(await ensurePrivateGitRepository(factory, cwd, storeRoot)).not.toBeNull();
+      // Taken as each write starts: already there, a quiet lock would be cleared
+      // as debris and a fresh one would read as a setup still running, and either
+      // way no write would fail.
+      let refused = 0;
+      const contended: typeof factory = (runnerCwd, env) => {
+        const inner = createGitRunner(runnerCwd, { env });
+        return Object.assign(
+          async (args: string[], options?: Parameters<GitRunner>[1]) => {
+            if (args[0] === "config") await writeFile(join(gitDir, "config.lock"), "");
+            const result = await inner(args, options);
+            if (args[0] === "config" && result.code !== 0) refused += 1;
+            return result;
+          },
+          { cwd: inner.cwd, env: inner.env },
+        );
+      };
+      expect(await ensurePrivateGitRepository(contended, cwd, storeRoot)).not.toBeNull();
+      expect(refused).toBeGreaterThan(1);
       expect((await storeConfig(gitDir, "core.worktree")).code).toBe(1);
 
       await rm(join(gitDir, "config.lock"));
@@ -1091,49 +1112,30 @@ describe("private per-workspace git repositories", () => {
     }
   });
   it("canonicalizes the store root so junction/8.3 alias spellings yield one gitDir", async () => {
-    // Regression for the owner-review finding: on machines whose TEMP/user dir
-    // is spelled in 8.3 short form (e.g. C:\Users\BAYLAR~1.SAD\...), the
-    // checkpoint records the realpath-canonicalized gitDir while the map entry
-    // was built from the raw store root — a string mismatch that made
-    // isPrivateRepository return false and the gc counter never increment
-    // (21 turns, 42 adds, 0 gcs). privateRepositoryPath must canonicalize
-    // BOTH inputs so every pipeline yields the same long-form path.
-    // The mixed-form probe here is a directory JUNCTION: realpath expands a
-    // junction to its target string while path.join does not — the exact
-    // 8.3-short-form shape (realpath expands, raw join keeps), reproducible
-    // on any machine without needing 8.3 short names to be enabled.
+    // Regression: on machines whose TEMP/user dir is spelled in 8.3 short form
+    // (e.g. C:\Users\BAYLAR~1.SAD\...), a checkpoint recorded the canonical
+    // gitDir while its backend kept the raw one, so the two never compared
+    // equal and the store was never gc'd. privateRepositoryPath must
+    // canonicalize its inputs so every spelling yields one long-form path.
+    // A link has the same shape on every platform (realpath expands it, a plain
+    // join keeps it), so this needs no 8.3 names; a junction needs no privilege.
     const cwd = await mkdtemp(join(tmpdir(), "omp-canon-cwd-"));
     const storeRoot = await mkdtemp(join(tmpdir(), "omp-canon-store-"));
     const alias = join(tmpdir(), `omp-canon-alias-${process.pid}-${Date.now()}`);
-    let aliasCreated = false;
     try {
-      try {
-        execFileSync("cmd", ["/c", "mklink", "/J", alias, storeRoot], { stdio: "ignore" });
-        aliasCreated = true;
-      } catch {
-        // Junction creation failed (filesystem without junction support):
-        // the 8.3 leg below still runs when short names are available.
-      }
-      // 8.3 short form of the same store root (%~fsI, unquoted set — a
-      // quoted set makes cmd emit a broken `F:\"C:\...` token). When
-      // short-name generation is disabled on the volume this equals the long
-      // form and the leg is a no-op; the junction leg above always forces a
-      // mixed form. The cwd needs no aliased form: it was already realpath-
-      // canonicalized on the sha side before this fix, so only the store
-      // root carries the mismatch (the owner's exact scenario).
-      let shortStoreRoot = storeRoot;
-      try {
-        shortStoreRoot = execFileSync("cmd", ["/c", `for %I in (${storeRoot}) do @echo %~fsI`], {
-          encoding: "utf8",
-        }).trim();
-      } catch {
-        // cmd unavailable or %~fsI failed: fall through to the other variants.
+      await symlink(storeRoot, alias, "junction");
+      const storeForms = [alias];
+      if (process.platform === "win32") {
+        // The 8.3 short form too (%~fsI, unquoted set — a quoted set makes cmd
+        // emit a broken `F:\"C:\...` token). The long form again on a volume
+        // that makes no short names.
+        storeForms.push(
+          execFileSync("cmd", ["/c", `for %I in (${storeRoot}) do @echo %~fsI`], {
+            encoding: "utf8",
+          }).trim(),
+        );
       }
       const canonical = privateRepositoryPath(storeRoot, cwd);
-      const storeForms = [
-        ...(aliasCreated ? [alias] : []),
-        ...(shortStoreRoot !== storeRoot ? [shortStoreRoot] : []),
-      ];
       for (const storeForm of storeForms) {
         expect(privateRepositoryPath(storeForm, cwd)).toBe(canonical);
       }
@@ -1148,9 +1150,9 @@ describe("private per-workspace git repositories", () => {
       expect(repository?.gitDir).toBe(canonical);
       if (repository) expect(await realpath(repository.gitDir)).toBe(repository.gitDir);
     } finally {
+      await rm(alias, { recursive: true, force: true });
       await rm(cwd, { recursive: true, force: true });
       await rm(storeRoot, { recursive: true, force: true });
-      if (aliasCreated) await rm(alias, { recursive: true, force: true });
     }
   });
 
