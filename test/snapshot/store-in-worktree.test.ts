@@ -85,7 +85,7 @@ describe("store inside the worktree", () => {
       // Three turns: the first seeds a fresh index, later ones reuse its lease.
       let last;
       for (let turn = 0; turn < 3; turn++) {
-        const before = await prepareBeforeTurn(snap, "store", defaultPool, undefined, repository);
+        const before = await prepareBeforeTurn(snap, repository, "store", defaultPool);
         if (before.status !== "git") throw new Error(before.reason);
         await writeFile(join(cwd, "a.txt"), `turn ${turn}\n`);
         const after = await finishAfterTurn(snap, before.checkpoint, null, null, defaultPool);

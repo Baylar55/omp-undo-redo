@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
 import { withRetry } from "../infra/async.js";
 import { HELD_OPEN_RETRY, heldOpen, renameWithRetry } from "../infra/fs.js";
+import type { TreeChange } from "../infra/git-parse.js";
 import { invoke, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
 import { readTree } from "../store/git-store.js";
@@ -21,7 +22,6 @@ import {
   misplacedHunkPaths,
   pathsBeyondLinks,
 } from "./restore-scope.js";
-import type { TreeChange } from "./restore-scope.js";
 
 /** `nestedRepositories` (with the files the turn moved out of one) and
  *  `unreadableFiles`: paths whose contents the restore could not touch,

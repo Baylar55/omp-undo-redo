@@ -2,6 +2,7 @@ import { readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CwdGitRunnerFactory, GitRepository } from "../../types.js";
+import { pathExists } from "../../infra/fs.js";
 import { borrowsObjects, isPartialClone, storeEnv } from "../git-store.js";
 import { gcPendingPath } from "../refs.js";
 import { storeHasRefs } from "../setup.js";
@@ -106,7 +107,7 @@ async function runPrivateGc(
   const mark = gcPendingPath(repository.storeDir);
   const claim = `${mark}.running`;
   try {
-    if (!(await stat(claim).catch(() => null))) {
+    if (!(await pathExists(claim))) {
       await rename(mark, claim).catch(() => undefined);
     }
     // Run from a neutral cwd so a slow gc never holds a handle on either the
@@ -219,15 +220,7 @@ async function storeExceedsAutoGcLimits(storeDir: string): Promise<boolean> {
  *  at all (stores orphaned before the mark existed). */
 export async function storeNeedsGc(storeDir: string): Promise<boolean> {
   const mark = gcPendingPath(storeDir);
-  for (const path of [mark, `${mark}.running`]) {
-    if (
-      await stat(path).then(
-        () => true,
-        () => false,
-      )
-    )
-      return true;
-  }
+  if ((await pathExists(mark)) || (await pathExists(`${mark}.running`))) return true;
   const objects = join(storeDir, "objects");
   const packs = await readdir(join(objects, "pack")).catch(() => [] as string[]);
   if (packs.some((name) => name.endsWith(".mtimes"))) return true;

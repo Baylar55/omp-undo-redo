@@ -2,7 +2,9 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GitRunner } from "../types.js";
-import { invoke, outputLines } from "../infra/git-runner.js";
+import { parseTreeChanges } from "../infra/git-parse.js";
+import type { TreeChange } from "../infra/git-parse.js";
+import { invoke, invokeRecords, outputLines } from "../infra/git-runner.js";
 import { debugLog } from "../infra/debug-log.js";
 import { readTree, writeTree } from "../store/git-store.js";
 import {
@@ -234,28 +236,25 @@ export async function pathsOutsideSnapshots(
   ];
   const keptPrefixes = keptRoots.map((path) => `${path}/`);
   for (const [side, commit] of [sourceHash, targetHash].entries()) {
-    // Entries: "<mode> <type> <object>\t<path>", a format `--index-info` reads.
-    let partial = "";
-    const feed = (chunk: string) => {
-      const entries = (partial + chunk).split("\0");
-      partial = entries.pop()!;
-      for (const entry of entries) {
-        const path = entry.slice(entry.indexOf("\t") + 1);
-        if (entry.startsWith("160000 ")) nested.add(path);
-        if (commit === sourceHash && pinnedFiles.has(path)) sourceEntries.set(path, entry);
-        if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
-          if (path.includes("\uFFFD")) undecodable ??= path;
-          keptEntries[side]!.set(path, entry);
+    const tree = await invokeRecords(
+      git,
+      ["ls-tree", "-r", "-z", "--full-tree", commit],
+      { timeoutMs: RESTORE_TIMEOUT_MS },
+      "\0",
+      (entries) => {
+        // "<mode> <type> <object>\t<path>", a format `--index-info` reads.
+        for (const entry of entries) {
+          const path = entry.slice(entry.indexOf("\t") + 1);
+          if (entry.startsWith("160000 ")) nested.add(path);
+          if (commit === sourceHash && pinnedFiles.has(path)) sourceEntries.set(path, entry);
+          if (keptRoots.includes(path) || keptPrefixes.some((prefix) => path.startsWith(prefix))) {
+            if (path.includes("\uFFFD")) undecodable ??= path;
+            keptEntries[side]!.set(path, entry);
+          }
         }
-      }
-    };
-    const tree = await invoke(git, ["ls-tree", "-r", "-z", "--full-tree", commit], {
-      timeoutMs: RESTORE_TIMEOUT_MS,
-      onStdout: feed,
-    });
+      },
+    );
     if (tree.error || tree.code !== 0) return null;
-    // A runner that ignores `onStdout` buffers instead; scanning twice is harmless.
-    feed(`${tree.stdout}\0`);
   }
   if (undecodable !== undefined) {
     debugLog({ event: "restore-pin-not-utf8", path: undecodable });
@@ -482,16 +481,6 @@ function headerPath(field: string): string | null {
   return name.startsWith("a/") ? name.slice(2) : null;
 }
 
-/** One `diff-tree -r --no-renames` record. */
-export interface TreeChange {
-  sourceMode: string;
-  targetMode: string;
-  sourceSha: string;
-  targetSha: string;
-  status: string;
-  path: string;
-}
-
 /** Every path that differs between `sourceHash` and `targetHash`, gitlinks
  *  included. Null when git fails. */
 export async function treeChanges(
@@ -505,22 +494,7 @@ export async function treeChanges(
     { timeoutMs: RESTORE_TIMEOUT_MS },
   );
   if (changes.error || changes.code !== 0) return null;
-  // Raw records: ":<srcmode> <dstmode> <srcsha> <dstsha> <status>\0<path>\0".
-  const fields = changes.stdout.split("\0");
-  const records: TreeChange[] = [];
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const [sourceMode, targetMode, sourceSha, targetSha, status] =
-      fields[index]!.slice(1).split(" ");
-    records.push({
-      sourceMode: sourceMode!,
-      targetMode: targetMode!,
-      sourceSha: sourceSha!,
-      targetSha: targetSha!,
-      status: status!,
-      path: fields[index + 1]!,
-    });
-  }
-  return records;
+  return parseTreeChanges(changes.stdout);
 }
 
 /** `--index-info -z` entries pinning every path of `changes` under one of

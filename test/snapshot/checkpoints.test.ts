@@ -25,7 +25,7 @@ import { isAbsolute, join, resolve, sep, toNamespacedPath } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { SessionNavigation } from "../../src/session/navigation.js";
-import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
+import { finishAfterTurn } from "../../src/snapshot/capture.js";
 import type {
   GitCheckpoint,
   GitRunner,
@@ -36,7 +36,13 @@ import type {
   SessionReader,
 } from "../../src/types.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
-import { defaultPool, gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
+import {
+  defaultPool,
+  gitRepository,
+  prepareBeforeTurn,
+  privateRefs,
+  snapshotEnv,
+} from "../helpers/index.js";
 import { checkpointNamespace } from "../../src/infra/paths.js";
 import { storeEnv } from "../../src/store/git-store.js";
 import { HISTORY_REF_ROOT, releaseRefs } from "../../src/store/refs.js";
@@ -233,6 +239,15 @@ describe("repository resolution", () => {
       // against the worktree root escaped the repository from a subdirectory.
       expect(fromNested.repository).toEqual(fromRoot.repository);
       expect(fromNested.repository.commonDir.startsWith(fromRoot.repository.worktree)).toBe(true);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a stable reason when the cwd is not a repository", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-non-repo-"));
+    try {
+      expect(await resolveRepository(gitRunner(cwd))).toEqual({ reason: "not_repository" });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -2491,16 +2506,6 @@ describe("history-safe Git checkpoints", () => {
       await releasePersistentSnapshotIndices([sessionId, ...freshIds]);
     }
   }, 120_000);
-
-  it("returns a stable reason when the cwd is not a repository", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-non-repo-"));
-    try {
-      const result = await prepareBeforeTurn(gitRunner(cwd), "non-repo", defaultPool);
-      expect(result).toEqual({ status: "session_only", reason: "not_repository" });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
 
   it("classifies a malformed HEAD instead of treating it as unborn", async () => {
     const { cwd, git, snap } = await makeRepo();

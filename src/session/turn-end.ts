@@ -4,7 +4,7 @@ import { timedOutAfter } from "../infra/async.js";
 import { reportFailure } from "../infra/debug-log.js";
 import { finishAfterTurn } from "../snapshot/capture.js";
 import { releaseCheckpoint, retainCheckpointForResume } from "../snapshot/checkpoint-refs.js";
-import type { SessionOnlyCheckpoint } from "../types.js";
+import type { FileCheckpointUnavailableReason, SessionOnlyCheckpoint } from "../types.js";
 import {
   ensureNavigation,
   liveSessionId,
@@ -126,75 +126,42 @@ async function finalizeTurn(
     return;
   }
 
-  let completed: SessionOnlyCheckpoint | undefined;
-  if (before.kind === "session") {
-    completed = {
+  const { parentLeafId } = before;
+  const sessionOnly = (reason: FileCheckpointUnavailableReason): Promise<void> =>
+    recordSessionOnly(services, typed, sessionId(), {
       kind: "session",
-      reason: before.reason,
-      parentLeafId: before.parentLeafId,
-      leafId: leafId,
-    };
-  } else {
-    const result = await finishAfterTurn(
-      services.gitRunnerFor(before.repository),
-      before,
-      before.parentLeafId,
+      reason,
+      parentLeafId,
       leafId,
-      services.leasePool,
-    );
-    if (result.status === "git") {
-      if (services.flags.finalizesCut) {
-        await releaseCheckpoint(
-          services.gitRunnerFor(result.checkpoint.repository),
-          result.checkpoint,
-        );
-        return;
-      }
-      // A next turn — in this session or any other, since they share the
-      // workspace — started before this after-snapshot finished, so the
-      // snapshot also contains that turn's edits: restoring from it would
-      // revert two turns of file changes while moving one session boundary.
-      // Only this turn loses its file checkpoint — every earlier turn's
-      // stays restorable, and `applyCheckpoint` patches rather than checks
-      // out, so it reports a conflict instead of clobbering unrecorded
-      // edits when an older restore crosses this gap.
-      if (services.turnSequence !== turnSequence) {
-        await releaseCheckpoint(
-          services.gitRunnerFor(result.checkpoint.repository),
-          result.checkpoint,
-        );
-        await recordSessionOnly(services, typed, sessionId(), {
-          kind: "session",
-          reason: "file_history_gap",
-          parentLeafId: before.parentLeafId,
-          leafId,
-        });
-        return;
-      }
-      const nav = await resolveNavigation(services, typed, sessionId(), before.parentLeafId);
-      if (!nav) {
-        await releaseCheckpoint(
-          services.gitRunnerFor(result.checkpoint.repository),
-          result.checkpoint,
-        );
-        return;
-      }
-      const retained = await retainCheckpointForResume(
-        services.gitRunnerFor(result.checkpoint.repository),
-        sessionId(),
-        result.checkpoint,
-      );
-      await nav.recordTurnEnd(retained);
-      return;
-    }
-    completed = {
-      kind: "session",
-      reason: result.reason,
-      parentLeafId: before.parentLeafId,
-      leafId: leafId,
-    };
+    });
+  if (before.kind === "session") return sessionOnly(before.reason);
+
+  const git = services.gitRunnerFor(before.repository);
+  const result = await finishAfterTurn(git, before, parentLeafId, leafId, services.leasePool);
+  if (result.status !== "git") return sessionOnly(result.reason);
+  const { checkpoint } = result;
+  if (services.flags.finalizesCut) {
+    await releaseCheckpoint(git, checkpoint);
+    return;
   }
-  await recordSessionOnly(services, typed, sessionId(), completed);
+  // A next turn — in this session or any other, since they share the
+  // workspace — started before this after-snapshot finished, so the
+  // snapshot also contains that turn's edits: restoring from it would
+  // revert two turns of file changes while moving one session boundary.
+  // Only this turn loses its file checkpoint — every earlier turn's
+  // stays restorable, and `applyCheckpoint` patches rather than checks
+  // out, so it reports a conflict instead of clobbering unrecorded
+  // edits when an older restore crosses this gap.
+  if (services.turnSequence !== turnSequence) {
+    await releaseCheckpoint(git, checkpoint);
+    return sessionOnly("file_history_gap");
+  }
+  const nav = await resolveNavigation(services, typed, sessionId(), parentLeafId);
+  if (!nav) {
+    await releaseCheckpoint(git, checkpoint);
+    return;
+  }
+  await nav.recordTurnEnd(await retainCheckpointForResume(git, sessionId(), checkpoint));
 }
 
 /** Never `async` (`npm run lint` refuses it): ending the run, claiming the

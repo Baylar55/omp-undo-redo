@@ -375,7 +375,6 @@ describe("private-repo housekeeping", () => {
       await sweepOrphanTempIndexes();
       for (const { directory } of leases) expect((await stat(directory)).isDirectory()).toBe(true);
     } finally {
-      pool.dispose();
       await Promise.all(
         leases.map(({ directory }) => rm(directory, { recursive: true, force: true })),
       );

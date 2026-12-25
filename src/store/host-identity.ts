@@ -16,7 +16,7 @@ export interface HostIdentity {
   persistent: boolean;
 }
 
-export interface HostIdentityOptions {
+interface HostIdentityOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDirectory?: string;

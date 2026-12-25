@@ -1,8 +1,17 @@
-import { rename, rm, writeFile, mkdir, open } from "node:fs/promises";
+import { rename, rm, stat, writeFile, mkdir, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { withRetry } from "./async.js";
 import type { RetrySchedule } from "./async.js";
+
+/** Whether `path` can be stat'ed: false for a missing one and for any error
+ *  that hides it. */
+export function pathExists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
 
 /** Write so readers never observe a partial file: write `temporary`, then
  *  rename it over `path`. Throws on failure; the temp never leaks. */

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ompUndoRedo from "../../src/index.js";
-import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
+import { finishAfterTurn } from "../../src/snapshot/capture.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { SessionNavigation } from "../../src/session/navigation.js";
 import type { GitRunner } from "../../src/types.js";
@@ -16,6 +16,7 @@ import {
   FakeExtensionApi,
   git as rawGit,
   makeRepository,
+  prepareBeforeTurn,
   privateRefs,
   rmRetry,
   snapshotEnv,

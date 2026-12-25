@@ -15,6 +15,7 @@ import {
 } from "./controller.js";
 import {
   isMainSession,
+  pendingFinalizes,
   resweepRetention,
   retentionResweepIntervalMs,
   runShutdownHousekeeping,
@@ -161,10 +162,8 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
     const state = sessions.get(liveSessionId(services, typed));
     // Every session's: a session left by /new or /resume may still be taking
     // its after-snapshot of the shared workspace, and a restore written under
-    // it would land in that session's checkpoint. Finalizes never reject.
-    const finalizes = [...sessions.values()].flatMap((s) =>
-      s.finalize === undefined ? [] : [s.finalize],
-    );
+    // it would land in that session's checkpoint.
+    const finalizes = pendingFinalizes(services);
     const guards: [Promise<unknown> | undefined, "capturing" | "finalizing"][] = [
       [state?.capture?.captured, "capturing"],
       [finalizes.length > 0 ? Promise.all(finalizes) : undefined, "finalizing"],
@@ -360,45 +359,35 @@ export function createRegistry(services: ExtensionServices): SessionRegistry {
       // Priority order: whatever OMP's cap cuts off runs on in the background
       // and is lost only if the process exits first.
       const teardown = (async () => {
-        try {
-          // First, and never cut short: `drainState` below suspends every
-          // navigation outside its queue, and a suspended navigation never
-          // saves. An invalidation landing after it would be dropped, keeping
-          // the stored redo the user just left behind.
-          await Promise.allSettled(
-            leftNavigations.map((navigation) => navigation.invalidateRedo()),
-          );
-          // Then local cleanup: idle index leases (a checked-out one may sit
-          // under a running git) and the runtime directory.
-          await Promise.all([
-            services.leasePool.releaseAll({ inUse: false }),
-            services.runtimeStore.shutdown(),
-          ]);
-          // Turn work only, never gcs or sweeps. The navigations stay attached
-          // meanwhile: a finalize done by then records its turn, so the next
-          // process can undo its files.
-          await timedOutAfter(
-            Promise.allSettled([
-              ...unclaimed.map((checkpoint) => releasePending(services, checkpoint)),
-              ...services.activeOperations,
-              ...[...sessions.values()].flatMap((s) =>
-                s.finalize === undefined ? [] : [s.finalize],
-              ),
-            ]),
-            SHUTDOWN_TURN_DRAIN_MS,
-          );
-          // A finalize still running releases its own checkpoint on completion,
-          // as does a capture (closing is set); the boot sweep reclaims an
-          // index one leaves behind.
-          services.flags.finalizesCut = true;
-          await services.leasePool.releaseAll();
-          await drainState();
-          await services.ownerRegistry.shutdown();
-        } finally {
-          // Even when a step above rejected: a failed subagent shutdown must
-          // not pin its pool in `livePools` for the process's lifetime.
-          services.leasePool.dispose();
-        }
+        // First, and never cut short: `drainState` below suspends every
+        // navigation outside its queue, and a suspended navigation never
+        // saves. An invalidation landing after it would be dropped, keeping
+        // the stored redo the user just left behind.
+        await Promise.allSettled(leftNavigations.map((navigation) => navigation.invalidateRedo()));
+        // Then local cleanup: idle index leases (a checked-out one may sit
+        // under a running git) and the runtime directory.
+        await Promise.all([
+          services.leasePool.releaseAll({ inUse: false }),
+          services.runtimeStore.shutdown(),
+        ]);
+        // Turn work only, never gcs or sweeps. The navigations stay attached
+        // meanwhile: a finalize done by then records its turn, so the next
+        // process can undo its files.
+        await timedOutAfter(
+          Promise.allSettled([
+            ...unclaimed.map((checkpoint) => releasePending(services, checkpoint)),
+            ...services.activeOperations,
+            ...pendingFinalizes(services),
+          ]),
+          SHUTDOWN_TURN_DRAIN_MS,
+        );
+        // A finalize still running releases its own checkpoint on completion,
+        // as does a capture (closing is set); the boot sweep reclaims an
+        // index one leaves behind.
+        services.flags.finalizesCut = true;
+        await services.leasePool.releaseAll();
+        await drainState();
+        await services.ownerRegistry.shutdown();
       })();
       // A git step that overran the budget must not cost the checked-out
       // leases: drop them now, filesystem only.

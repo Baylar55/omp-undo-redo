@@ -197,7 +197,7 @@ export function snapshotRunnerEnv(repository: GitRepository): Record<string, str
 }
 
 /** Inverse of `snapshotRunnerEnv`: the store `git` is bound to, if any. */
-export function boundStore(git: GitRunner): string | undefined {
+function boundStore(git: GitRunner): string | undefined {
   const objects = git.env?.GIT_OBJECT_DIRECTORY;
   return objects ? dirname(objects) : git.env?.GIT_DIR;
 }

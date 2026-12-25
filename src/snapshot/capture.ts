@@ -1,4 +1,3 @@
-import { stat } from "node:fs/promises";
 import type { CheckpointOwnerRegistry } from "../store/owners.js";
 import type {
   FileCheckpointUnavailableReason,
@@ -7,9 +6,9 @@ import type {
   GitRunner,
   PendingGitCheckpoint,
 } from "../types.js";
+import { pathExists } from "../infra/fs.js";
 import { run } from "../infra/git-runner.js";
-import { storeEnv, boundStore, ownedPathsInWorktree } from "../store/git-store.js";
-import { resolveRepository, canonicalPath } from "../store/discovery.js";
+import { storeEnv, ownedPathsInWorktree } from "../store/git-store.js";
 import { pinBorrowedObjects } from "../store/pinning.js";
 import { persistentIndexKey } from "./index-leases.js";
 import type { IndexLeasePool } from "./index-leases.js";
@@ -22,40 +21,22 @@ export type PrepareBeforeTurnResult =
   | { status: "git"; checkpoint: PendingGitCheckpoint }
   | { status: "session_only"; reason: FileCheckpointUnavailableReason };
 
-export type FinishAfterTurnResult =
+type FinishAfterTurnResult =
   | { status: "git"; checkpoint: GitCheckpoint }
   | { status: "session_only"; reason: FileCheckpointUnavailableReason };
 
-/** `known`: the store-bound repository `git` was created for. Callers holding
- *  the backend pass it, which spares a `rev-parse` per turn and lets a host
- *  runner factory that wraps runners without re-exposing `runner.env` still
- *  capture. Without it the repository is resolved from `git`. */
+/** `repository`: the store-bound repository `git` was created for. */
 export async function prepareBeforeTurn(
   git: GitRunner,
+  repository: GitRepository,
   sessionId: string,
   pool: IndexLeasePool,
   ownerRegistry?: CheckpointOwnerRegistry,
-  known?: GitRepository,
 ): Promise<PrepareBeforeTurnResult> {
-  let repository: GitRepository;
-  if (known) {
-    // A git dir removed mid-session must not let discovery fall through to an
-    // enclosing repository; a stat keeps the turn spawn-free.
-    if (!(await stat(known.gitDir).catch(() => null))) {
-      return { status: "session_only", reason: "not_repository" };
-    }
-    repository = known;
-  } else {
-    const resolved = await resolveRepository(git);
-    if ("reason" in resolved) return { status: "session_only", reason: resolved.reason };
-    // Fail closed: without a store, snapshot objects and refs would land in
-    // the user's repository, where all-refs operations export them.
-    const store = boundStore(git);
-    if (!store) return { status: "session_only", reason: "repository_unresolvable" };
-    repository = {
-      ...resolved.repository,
-      storeDir: await canonicalPath(store, resolved.repository.worktree),
-    };
+  // With the git dir removed mid-session, git would fall through to an
+  // enclosing repository; a stat keeps the turn spawn-free.
+  if (!(await pathExists(repository.gitDir))) {
+    return { status: "session_only", reason: "not_repository" };
   }
 
   const ownership = ownerRegistry

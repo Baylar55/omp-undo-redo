@@ -6,8 +6,6 @@ import { createRegistry } from "./session/registry.js";
 import { createServices } from "./session/services.js";
 import type { OmpUndoRedoDependencies } from "./session/services.js";
 
-export type { OmpUndoRedoDependencies } from "./session/services.js";
-
 export default function ompUndoRedo(pi: ExtensionAPI, deps: OmpUndoRedoDependencies = {}): void {
   const services = createServices(deps);
   const registry = createRegistry(services);

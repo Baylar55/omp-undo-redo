@@ -1,8 +1,10 @@
-import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { GitRepository, GitRunner } from "../types.js";
-import { invoke } from "../infra/git-runner.js";
+import { pathExists } from "../infra/fs.js";
+import { parseTreeChanges } from "../infra/git-parse.js";
+import { invoke, invokeRecords } from "../infra/git-runner.js";
 import {
   borrowsObjects,
   isPartialClone,
@@ -41,11 +43,8 @@ export async function pinBorrowedObjects(
   );
   const candidates = new Set<string>();
   if (changed.code === 0) {
-    // Raw records: ":<srcmode> <dstmode> <srcsha> <dstsha> <status>\0<path>\0".
-    const fields = changed.stdout.split("\0");
-    for (let index = 0; index + 1 < fields.length; index += 2) {
-      const [, mode, , sha] = fields[index]!.slice(1).split(" ");
-      if (mode !== "160000" && sha && !/^0+$/.test(sha)) candidates.add(sha);
+    for (const { targetMode, targetSha } of parseTreeChanges(changed.stdout)) {
+      if (targetMode !== "160000" && !/^0+$/.test(targetSha)) candidates.add(targetSha);
     }
     // No difference means the snapshot is HEAD's own tree.
     if (candidates.size > 0) candidates.add(tree);
@@ -53,33 +52,20 @@ export async function pinBorrowedObjects(
     if (changed.error) return false;
     const head = await invoke(git, ["rev-parse", "--verify", "-q", "HEAD"], { env });
     if (head.code === 0 || head.error) return false;
-    // The index lists every staged path, so its listing grows with the tree:
-    // it is streamed and only the ids are kept. Entries are
-    // "<mode> <object> <stage>\t<path>\0"; a chunk may end mid-entry.
-    let partial = "";
-    const feed = (chunk: string) => {
-      const entries = (partial + chunk).split("\0");
-      partial = entries.pop()!;
+    // The index lists every staged path: only the ids are kept. Entries are
+    // "<mode> <object> <stage>\t<path>\0".
+    const staged = await invokeRecords(git, ["ls-files", "-s", "-z"], { env }, "\0", (entries) => {
       for (const entry of entries) {
         const [mode, sha] = entry.split(" ", 2);
         if (sha && mode !== "160000") candidates.add(sha);
       }
-    };
-    const staged = await invoke(git, ["ls-files", "-s", "-z"], { env, onStdout: feed });
+    });
     if (staged.code !== 0) return false;
-    // A runner that ignores `onStdout` buffers instead; the NUL flushes the
-    // last entry.
-    feed(`${staged.stdout}\0`);
     candidates.add(tree);
   }
   const objects = join(repository.storeDir, "objects");
   const loose = await Promise.all(
-    [...candidates].map((id) =>
-      stat(join(objects, id.slice(0, 2), id.slice(2))).then(
-        () => true,
-        () => false,
-      ),
-    ),
+    [...candidates].map((id) => pathExists(join(objects, id.slice(0, 2), id.slice(2)))),
   );
   const unknown = [...candidates].filter((_, index) => !loose[index]);
   if (unknown.length === 0) return true;
@@ -146,18 +132,9 @@ export async function pinStoreObjects(
     timeoutMs: 2 * timeoutMs,
   });
   let count = 0;
-  let partial = "";
-  const feed = (chunk: string) => {
-    const lines = (partial + chunk).split("\n");
-    partial = lines.pop()!;
-    // Edges ("-<id>") are HEAD's commits, not objects to pin.
-    const objects = lines.filter((line) => line && !line.startsWith("-"));
-    count += objects.length;
-    if (objects.length > 0) input.write(`${objects.join("\n")}\n`);
-  };
   // A snapshot whose content the user already pruned stays broken; it must
   // not keep every other snapshot from being pinned.
-  const listed = await invoke(
+  const listed = await invokeRecords(
     git,
     [
       "rev-list",
@@ -167,11 +144,15 @@ export async function pinStoreObjects(
       "--all",
       ...(headHash ? ["--not", headHash] : []),
     ],
-    { timeoutMs, onStdout: feed },
+    { timeoutMs },
+    "\n",
+    (lines) => {
+      // Edges ("-<id>") are HEAD's commits, not objects to pin.
+      const objects = lines.filter((line) => line && !line.startsWith("-"));
+      count += objects.length;
+      if (objects.length > 0) input.write(`${objects.join("\n")}\n`);
+    },
   );
-  // A runner that ignores `onStdout` buffers instead; the newline flushes
-  // the last line.
-  feed(`${listed.stdout}\n`);
   const complete = listed.code === 0 && !listed.error;
   // A line that is no object id makes pack-objects die before it writes a
   // pack: a partial list must not be kept, and an empty one would still

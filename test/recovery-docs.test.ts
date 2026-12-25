@@ -147,13 +147,7 @@ describe.each(shells)("documented recovery commands ($name)", (shell) => {
           await put("staged.txt", "staged");
           await git(cwd, ["add", "staged.txt"]);
         }
-        const pending = await prepareBeforeTurn(
-          snap,
-          `recover-${mode}`,
-          defaultPool,
-          undefined,
-          repository,
-        );
+        const pending = await prepareBeforeTurn(snap, repository, `recover-${mode}`, defaultPool);
         if (pending.status !== "git") throw new Error(`no before-snapshot: ${pending.reason}`);
         await put("a.txt", "v2");
         await rm(join(cwd, "c.txt"));

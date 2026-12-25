@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import type { GitRunner } from "../types.js";
 import type { RetrySchedule } from "../infra/async.js";
+import { pathExists } from "../infra/fs.js";
 import { canonicalCwd, defaultStoreRoot } from "../infra/paths.js";
 import { localStoreHost } from "./host-identity.js";
 
@@ -120,14 +121,7 @@ async function setupState(gitDir: string): Promise<"new" | "done" | "busy" | "in
   if (finished !== false) return finished ? "done" : "busy";
   if (Date.now() - Math.max(head, config, lock) < SETUP_QUIET_MS) return "busy";
   if (lock !== 0) await rm(join(gitDir, "config.lock"), { force: true }).catch(() => undefined);
-  return (await hasObjects(gitDir)) ? "config" : "init";
-}
-
-function hasObjects(gitDir: string): Promise<boolean> {
-  return stat(join(gitDir, "objects")).then(
-    () => true,
-    () => false,
-  );
+  return (await pathExists(join(gitDir, "objects"))) ? "config" : "init";
 }
 
 /** After a failed setup step. ~1.6s of backoff in total: enough for launches
@@ -174,7 +168,8 @@ export async function setUpStore(
     if (now === "done" && !initRan) return true;
     // A repeated `git init` resets `core.bare`: only once `objects/` shows
     // some init finished is the config alone redone.
-    state = now === "new" ? "new" : (await hasObjects(gitDir)) ? "config" : "init";
+    const initFinished = await pathExists(join(gitDir, "objects"));
+    state = now === "new" ? "new" : initFinished ? "config" : "init";
   }
 }
 

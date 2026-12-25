@@ -24,7 +24,7 @@ const content = (path: string) => readFile(file(path), "utf8").catch(() => null)
 
 /** Every turn of a test reuses the index of the one before. */
 async function turn(edit: () => Promise<unknown>): Promise<GitCheckpoint> {
-  const before = await prepareBeforeTurn(snap, "sparse", defaultPool, undefined, repository);
+  const before = await prepareBeforeTurn(snap, repository, "sparse", defaultPool);
   if (before.status !== "git") throw new Error(before.reason);
   await edit();
   const after = await finishAfterTurn(snap, before.checkpoint, null, null, defaultPool);

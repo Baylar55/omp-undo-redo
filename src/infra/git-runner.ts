@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { GitCommandResult, GitRunner } from "../types.js";
+import type { GitCommandResult, GitRunner, GitRunOptions } from "../types.js";
 import { debugLog } from "./debug-log.js";
 
 const TERMINATION_GRACE_MS = 250;
@@ -38,7 +38,7 @@ async function findGitOnPath(env: NodeJS.ProcessEnv): Promise<string | null> {
  *  when the child is genuinely wedged, never on a merely slow workspace. */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 
-export interface GitRunnerDependencies {
+interface GitRunnerDependencies {
   /** Fixed env merged after `process.env` (minus `STRIPPED_ENV`) and before per-invocation
    *  `options.env`, so it overrides the process environment. Used for private
    *  per-workspace repositories where GIT_DIR must be present on every command;
@@ -369,6 +369,30 @@ export async function invoke(
   } catch {
     return { stdout: "", stderr: "", code: 1, error: "unavailable" };
   }
+}
+
+/** `invoke` for a listing that grows with the repository: streamed, never held
+ *  whole. `visit` gets its records, each ended by `separator` in the output, as
+ *  they complete; some can be empty. */
+export async function invokeRecords(
+  git: GitRunner,
+  args: string[],
+  options: GitRunOptions,
+  separator: string,
+  visit: (records: string[]) => void,
+): Promise<GitCommandResult> {
+  let partial = "";
+  // A chunk may end mid-record.
+  const feed = (chunk: string) => {
+    const records = (partial + chunk).split(separator);
+    partial = records.pop()!;
+    visit(records);
+  };
+  const listed = await invoke(git, args, { ...options, onStdout: feed });
+  // A runner that ignores `onStdout` buffers instead; the separator flushes
+  // the last record.
+  feed(`${listed.stdout}${separator}`);
+  return listed;
 }
 
 export async function run(

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { GitRunner, SnapshotIndexLease } from "../types.js";
-import { invoke } from "../infra/git-runner.js";
+import { invoke, invokeRecords } from "../infra/git-runner.js";
 import {
   inStore,
   isPartialClone,
@@ -82,21 +82,11 @@ async function seedFromUserIndex(
     return false;
   }
   if ((await invoke(git, ["read-tree", "--reset", tree], { env })).code !== 0) return false;
-  // Tags: "H" plain, "S" skip-worktree, lowercase assume-unchanged. One
-  // entry per tracked path, so the listing is streamed, never held whole;
-  // a chunk may end mid-entry.
+  // Tags: "H" plain, "S" skip-worktree, lowercase assume-unchanged.
   let flagged = false;
-  let partial = "";
-  const feed = (chunk: string) => {
-    if (flagged) return;
-    const records = (partial + chunk).split("\0");
-    partial = records.pop()!;
-    flagged = records.some((record) => record && !record.startsWith("H "));
-  };
-  const listed = await invoke(git, ["ls-files", "-v", "-z"], { env, onStdout: feed });
-  // A runner that ignores `onStdout` buffers instead; the NUL flushes the
-  // last entry.
-  feed(`${listed.stdout}\0`);
+  const listed = await invokeRecords(git, ["ls-files", "-v", "-z"], { env }, "\0", (records) => {
+    flagged ||= records.some((record) => record && !record.startsWith("H "));
+  });
   return listed.code === 0 && !flagged;
 }
 
@@ -194,14 +184,11 @@ async function markAbsentEntries(
   // As many paths as the sparse checkout leaves out, so piped, never held whole.
   const input = new PassThrough();
   const marking = invoke(git, ["update-index", "-z", "--skip-worktree", "--stdin"], { env, input });
-  let partial = "";
-  const feed = (chunk: string) => {
-    let paths = (partial + chunk).split("\0");
-    partial = paths.pop()!;
+  const mark = (records: string[]) => {
     // `-t` lines: "<tag> <path>", tag "S" for skip-worktree.
-    if (marksFollowDisk) {
-      paths = paths.filter((line) => line.startsWith("S ")).map((line) => line.slice(2));
-    }
+    const paths = marksFollowDisk
+      ? records.filter((line) => line.startsWith("S ")).map((line) => line.slice(2))
+      : records;
     // A name that is not UTF-8 decodes to U+FFFD, and git refuses the whole
     // batch over it. Unmarked, the file is left out of every snapshot.
     const absent = paths.filter((path) => path && !unmarked.has(path) && !path.includes("\uFFFD"));
@@ -210,10 +197,8 @@ async function markAbsentEntries(
   // The setting tells git to keep the marks of files on disk.
   const marked = ["-c", "sparse.expectFilesOutsideOfPatterns=false", "ls-files", "-z", "-t"];
   const listed = marksFollowDisk
-    ? await invoke(git, [...marked, "--", WORKTREE_PATHSPEC], { onStdout: feed })
-    : await invoke(git, missing, { env, onStdout: feed });
-  // A runner that ignores `onStdout` buffers instead; the NUL flushes the last path.
-  feed(`${listed.stdout}\0`);
+    ? await invokeRecords(git, [...marked, "--", WORKTREE_PATHSPEC], {}, "\0", mark)
+    : await invokeRecords(git, missing, { env }, "\0", mark);
   input.end();
   if ((await marking).code !== 0 || listed.code !== 0) return false;
   // Marking makes git forget that the index holds `tree`: `write-tree` would

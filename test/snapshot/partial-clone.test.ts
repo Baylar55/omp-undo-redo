@@ -40,7 +40,7 @@ async function notDownloaded(): Promise<number> {
 }
 
 async function turn(session: string, edit: () => Promise<unknown>): Promise<GitCheckpoint> {
-  const before = await prepareBeforeTurn(snap, session, defaultPool, undefined, repository);
+  const before = await prepareBeforeTurn(snap, repository, session, defaultPool);
   if (before.status !== "git") throw new Error(before.reason);
   await edit();
   const after = await finishAfterTurn(snap, before.checkpoint, null, null, defaultPool);

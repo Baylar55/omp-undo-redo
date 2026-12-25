@@ -58,14 +58,14 @@ src/
 │
 ├── infra/
 │   ├── async.ts                 withRetry, timedOutAfter, track
-│   ├── fs.ts                    writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
+│   ├── fs.ts                    pathExists, writeFileAtomic, writeJsonAtomic, writeExclusive, removeDirWithRetry
 │   ├── paths.ts                 canonicalCwd, store/runtime root resolution, checkpointNamespace
 │   ├── debug-log.ts             debugLog (OMP_UNDO_REDO_DEBUG)
-│   ├── git-parse.ts             parseRefLines
-│   └── git-runner.ts            createGitRunner (spawn, timeouts, env sanitizing, Windows), invoke, run
+│   ├── git-parse.ts             parseRefLines, parseTreeChanges
+│   └── git-runner.ts            createGitRunner (spawn, timeouts, env sanitizing, Windows), invoke, invokeRecords, run
 │
 ├── store/
-│   ├── refs.ts                  ref namespace, gc-pending mark, batched/loose ref deletion
+│   ├── refs.ts                  ref namespace and listing, gc-pending mark, batched/loose ref deletion
 │   ├── discovery.ts             resolveRepository (rev-parse → DiscoveredRepository)
 │   ├── setup.ts                 store creation shared by both kinds (concurrent setup, retries)
 │   ├── git-store.ts             Git-mode store: ensureGitSnapshotStore, runner env (alternates)

@@ -1,4 +1,5 @@
 import type {
+  ActionId,
   GitCheckpoint,
   GitRunnerFactory,
   ManualRestore,
@@ -295,24 +296,18 @@ export class SessionNavigation {
     target: "before" | "after",
     failed?: CheckpointApplyResult,
   ): ManualRestore {
-    const { storeDir } = checkpoint.repository;
-    const savedEdits = failed?.status === "failed" ? failed.savedEdits : undefined;
-    return target === "before"
-      ? {
-          storeDir,
-          sourceHash: checkpoint.afterHash,
-          targetHash: checkpoint.beforeHash,
-          savedEdits,
-        }
-      : {
-          storeDir,
-          sourceHash: checkpoint.beforeHash,
-          targetHash: checkpoint.afterHash,
-          savedEdits,
-        };
+    const { beforeHash, afterHash } = checkpoint;
+    const [sourceHash, targetHash] =
+      target === "before" ? [afterHash, beforeHash] : [beforeHash, afterHash];
+    return {
+      storeDir: checkpoint.repository.storeDir,
+      sourceHash,
+      targetHash,
+      savedEdits: failed?.status === "failed" ? failed.savedEdits : undefined,
+    };
   }
 
-  private async saveIntent(direction: "undo" | "redo", checkpoint: GitCheckpoint): Promise<void> {
+  private async saveIntent(direction: ActionId, checkpoint: GitCheckpoint): Promise<void> {
     const { beforeRef, beforeHash, afterRef, afterHash } = checkpoint;
     await this.intents
       .save({ direction, beforeRef, beforeHash, afterRef, afterHash })
@@ -353,29 +348,37 @@ export class SessionNavigation {
   }
 
   undo(): Promise<NavigationResult> {
-    return this.serializeRestore(() => this.performUndo());
+    return this.serializeRestore(() => this.performMove("undo"));
   }
 
-  private async performUndo(): Promise<NavigationResult> {
-    if (this.currentIndex < 0) return { status: "empty" };
-    const checkpoint = await this.holeIfRemoved(this.currentIndex);
+  redo(): Promise<NavigationResult> {
+    return this.serializeRestore(() => this.performMove("redo"));
+  }
+
+  private async performMove(direction: ActionId): Promise<NavigationResult> {
+    const undoing = direction === "undo";
+    const index = undoing ? this.currentIndex : this.currentIndex + 1;
+    if (index < 0 || index >= this.checkpoints.length) return { status: "empty" };
+    const step = undoing ? -1 : 1;
+    const checkpoint = await this.holeIfRemoved(index);
     // Resolved before any file is written: a host read that throws leaves nothing half done.
-    const target = this.undoTarget(checkpoint);
+    const leafId = undoing ? this.undoTarget(checkpoint) : checkpoint.leafId;
     if (checkpoint.kind === "session") {
-      if (!(await this.navigateSession(target))) return { status: "cancelled" };
-      this.currentIndex--;
+      if (!(await this.navigateSession(leafId))) return { status: "cancelled" };
+      this.currentIndex += step;
       await this.persistState();
       return this.sessionOnlyResult(checkpoint);
     }
 
-    await this.saveIntent("undo", checkpoint);
-    const applied = await this.applyFileCheckpoint(checkpoint, "before");
+    const target = undoing ? "before" : "after";
+    await this.saveIntent(direction, checkpoint);
+    const applied = await this.applyFileCheckpoint(checkpoint, target);
     if (applied.status !== "applied") {
       await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "before", applied));
+      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, target, applied));
     }
-    if (!(await this.navigateSession(target))) {
-      const compensated = await this.applyFileCheckpoint(checkpoint, "after");
+    if (!(await this.navigateSession(leafId))) {
+      const compensated = await this.applyFileCheckpoint(checkpoint, undoing ? "after" : "before");
       // Cleared even when this fails: the next load could find the files at
       // the target and move the cursor, completing the navigation just
       // cancelled, or misjudge files the user has since fixed by hand. The
@@ -384,48 +387,12 @@ export class SessionNavigation {
       if (compensated.status !== "applied")
         return {
           status: "rollback_failed",
-          ...this.manualRestore(checkpoint, "before", compensated),
+          ...this.manualRestore(checkpoint, target, compensated),
         };
       return { status: "cancelled" };
     }
-    this.currentIndex--;
+    this.currentIndex += step;
     // Unsaved, the cursor dies with the process: the intent lets the next load move it.
-    if (await this.persistState()) await this.clearIntent();
-    return this.restoredResult(applied);
-  }
-
-  redo(): Promise<NavigationResult> {
-    return this.serializeRestore(() => this.performRedo());
-  }
-
-  private async performRedo(): Promise<NavigationResult> {
-    if (this.currentIndex >= this.checkpoints.length - 1) return { status: "empty" };
-    const checkpoint = await this.holeIfRemoved(this.currentIndex + 1);
-    if (checkpoint.kind === "session") {
-      if (!(await this.navigateSession(checkpoint.leafId))) return { status: "cancelled" };
-      this.currentIndex++;
-      await this.persistState();
-      return this.sessionOnlyResult(checkpoint);
-    }
-
-    await this.saveIntent("redo", checkpoint);
-    const applied = await this.applyFileCheckpoint(checkpoint, "after");
-    if (applied.status !== "applied") {
-      await this.clearIntent();
-      return this.restoreFailedResult(applied, this.manualRestore(checkpoint, "after", applied));
-    }
-    if (!(await this.navigateSession(checkpoint.leafId))) {
-      const compensated = await this.applyFileCheckpoint(checkpoint, "before");
-      // Cleared even when this fails: see performUndo.
-      await this.clearIntent();
-      if (compensated.status !== "applied")
-        return {
-          status: "rollback_failed",
-          ...this.manualRestore(checkpoint, "after", compensated),
-        };
-      return { status: "cancelled" };
-    }
-    this.currentIndex++;
     if (await this.persistState()) await this.clearIntent();
     return this.restoredResult(applied);
   }

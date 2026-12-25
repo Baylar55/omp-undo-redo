@@ -1,7 +1,7 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { withRetry } from "../infra/async.js";
-import { HELD_OPEN_RETRY, heldOpen, writeJsonAtomic } from "../infra/fs.js";
+import { HELD_OPEN_RETRY, heldOpen, pathExists, writeJsonAtomic } from "../infra/fs.js";
 import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "../store/git-store.js";
 import { touchSessionHeartbeat } from "./liveness.js";
@@ -239,11 +239,7 @@ export class SessionHistoryStore {
    *  Skips the write when a tombstone appeared mid-load so a completed
    *  expiration is never resurrected. */
   private async refreshStoredTimestamp(parsed: StoredHistory): Promise<void> {
-    const tombstoneFile = tombstonePath(this.repository, this.sessionId);
-    const claimed = await stat(tombstoneFile)
-      .then(() => true)
-      .catch(() => false);
-    if (claimed) return;
+    if (await pathExists(tombstonePath(this.repository, this.sessionId))) return;
     await this.write(parsed.checkpoints, parsed.currentIndex);
   }
 

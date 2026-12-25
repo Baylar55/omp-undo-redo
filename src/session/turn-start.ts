@@ -150,10 +150,10 @@ export async function beforeAgentStart(
       backend.kind === "git"
         ? await prepareBeforeTurn(
             backend.git,
+            backend.repository,
             sessionId,
             services.leasePool,
             services.ownerRegistry,
-            backend.repository,
           )
         : { status: "session_only" as const, reason: backend.reason };
     // The leaf recorded above, never a fresh getLeafId(): the run has moved it.

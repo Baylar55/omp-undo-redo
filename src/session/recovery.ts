@@ -11,7 +11,7 @@ import type {
 } from "../types.js";
 import { recoveryCompletedNotice, recoveryPartialNotice } from "./notices.js";
 
-export type RestoreRecovery =
+type RestoreRecovery =
   /** No restore of `state` was in flight: the intent outlived a persisted cursor. */
   | { outcome: "stale" }
   /** The worktree is still at the source: nothing to do. */

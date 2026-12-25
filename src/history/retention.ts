@@ -1,33 +1,24 @@
 import { readdir, readFile, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
-import { writeJsonAtomic } from "../infra/fs.js";
+import { pathExists, writeJsonAtomic } from "../infra/fs.js";
 import { heartbeatTtlMs, pruneStaleHeartbeats, sessionHeartbeatIsFresh } from "./liveness.js";
 import { pruneExpiredTombstones } from "./tombstones.js";
 import type { ExpirationTombstone, GitRepository, GitRunner } from "../types.js";
-import { parseRefLines, type RefSpec } from "../infra/git-parse.js";
+import type { RefSpec } from "../infra/git-parse.js";
 import { invoke } from "../infra/git-runner.js";
-import { markGcPending, HISTORY_REF_ROOT } from "../store/refs.js";
+import { listRefs, markGcPending, HISTORY_REF_ROOT } from "../store/refs.js";
 import { historyDirectory, tombstonePath, restoreIntentPath } from "./layout.js";
 import { GIT_OBJECT_ID, HASH } from "./codec.js";
 
-/** One listing of every session's history refs, grouped by session hash.
- *  It must read no object: one missing or empty commit (a power cut) fails
- *  the whole listing, and nothing in the store would ever expire. Null result:
- *  the listing is unusable, so the caller must touch nothing — a malformed
- *  listing is never "no refs", and an object id that is not a full hex id
- *  must never reach `update-ref`, where an omitted old value deletes
- *  unconditionally. */
+/** One listing of every session's history refs, grouped by session hash. Null
+ *  result: the listing is unusable, so the caller must touch nothing. An object
+ *  id that is not a full hex id makes it so: it must never reach `update-ref`,
+ *  where an omitted old value deletes unconditionally. */
 async function listHistoryRefs(
   git: GitRunner,
   repository: GitRepository,
 ): Promise<Map<string, RefSpec[]> | null> {
-  const result = await invoke(
-    git,
-    ["for-each-ref", "--format=%(refname)%00%(objectname)", HISTORY_REF_ROOT],
-    { env: { GIT_DIR: repository.storeDir } },
-  );
-  if (result.code !== 0 || result.error) return null;
-  const refs = parseRefLines(result.stdout);
+  const refs = await listRefs(git, [HISTORY_REF_ROOT], { env: { GIT_DIR: repository.storeDir } });
   if (!refs) return null;
   const bySession = new Map<string, RefSpec[]>();
   for (const entry of refs) {
@@ -142,16 +133,12 @@ export async function expireGitSessionHistories(
     // the JSON, so a fresh heartbeat or the tombstone vanishing means the
     // JSON is new live state and must survive.
     const existingTombstone = tombstonePath(repository, sessionHash);
-    const tombstoned = await stat(existingTombstone)
-      .then(() => true)
-      .catch(() => false);
-    if (tombstoned) {
+    if (await pathExists(existingTombstone)) {
       if (getActive().has(sessionHash)) continue;
       if (await heartbeatIsFresh(sessionHash)) continue;
-      const stillTombstoned = await stat(existingTombstone)
-        .then(() => true)
-        .catch(() => false);
-      if (stillTombstoned) await rm(filePath, { force: true }).catch(() => undefined);
+      if (await pathExists(existingTombstone)) {
+        await rm(filePath, { force: true }).catch(() => undefined);
+      }
       continue;
     }
 
@@ -234,9 +221,7 @@ export async function expireGitSessionHistories(
       // Upgrade if fast clocks prove common: age such sets from first sighting.
       if (!(await refsAreOlderThan(git, repository, refs, cutoff))) continue;
       if (await heartbeatIsFresh(sessionHash)) continue;
-      const jsonAppeared = await stat(join(dir, `${sessionHash}.json`))
-        .then(() => true)
-        .catch(() => false);
+      const jsonAppeared = await pathExists(join(dir, `${sessionHash}.json`));
       if (jsonAppeared || getActive().has(sessionHash)) continue;
       if (await deleteHistoryRefs(git, repository, refs)) refsRemoved += 1;
     }

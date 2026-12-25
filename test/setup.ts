@@ -1,5 +1,7 @@
 import { rm } from "node:fs/promises";
 import type * as NodeOs from "node:os";
+import type * as IndexLeasesModule from "../src/snapshot/index-leases.js";
+import type { IndexLeasePool } from "../src/snapshot/index-leases.js";
 import type * as HostIdentityModule from "../src/store/host-identity.js";
 import type { HostIdentity } from "../src/store/host-identity.js";
 import { tmpdir } from "node:os";
@@ -68,10 +70,17 @@ afterAll(() =>
 );
 
 // Snapshot index leases live in %TEMP%/omp-undo-redo-index-* until
-// session_shutdown, which most suites never emit. Each test file runs in its
-// own worker process, so its leases are all released here. Imported late:
-// a static import would load index-leases.js before a suite's vi.mock applies.
-afterAll(async () => {
-  const { releaseAllPersistentSnapshotIndices } = await import("../src/snapshot/index-leases.js");
-  await releaseAllPersistentSnapshotIndices();
+// session_shutdown, which most suites never emit: the leases of every pool a
+// test file creates, its extension copies' included, are released after it.
+const leasePools = vi.hoisted(() => [] as IndexLeasePool[]);
+vi.mock("../src/snapshot/index-leases.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof IndexLeasesModule>();
+  class TrackedLeasePool extends actual.IndexLeasePool {
+    constructor() {
+      super();
+      leasePools.push(this);
+    }
+  }
+  return { ...actual, IndexLeasePool: TrackedLeasePool };
 });
+afterAll(() => Promise.all(leasePools.map((pool) => pool.releaseAll())));

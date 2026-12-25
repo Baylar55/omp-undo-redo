@@ -61,48 +61,24 @@ afterEach(async () => {
 });
 
 describe("pinStoreObjects", () => {
-  it("pins every listed object when rev-list output arrives split mid-line", async () => {
-    await snapshot("draft");
-    // Real rev-list output, handed on in 7-character pieces.
-    const chunked = revListVia((args, options) =>
-      storeGit(args, {
-        ...options,
-        onStdout: (chunk) => {
+  it.each([
+    {
+      arrives: "split mid-line",
+      onStdout:
+        (options: GitRunOptions | undefined): GitRunOptions["onStdout"] =>
+        (chunk) => {
           for (let at = 0; at < chunk.length; at += 7) options?.onStdout?.(chunk.slice(at, at + 7));
         },
-      }),
-    );
-
-    await pinStoreObjects(chunked, repository, TIMEOUT_MS);
-
-    const keeps = (await readdir(packDir)).filter((name) => name.endsWith(".keep"));
-    expect(keeps).toHaveLength(1);
-    const head = await git(cwd, ["rev-parse", "HEAD"]);
-    const listed = await storeGit([
-      "rev-list",
-      "--objects",
-      "--objects-edge-aggressive",
-      "--all",
-      "--not",
-      head,
-    ]);
-    const expected = listed.stdout
-      .split("\n")
-      .filter((line) => line && !line.startsWith("-"))
-      .map((line) => line.slice(0, 40))
-      .sort();
-    expect(expected).toHaveLength(6); // commit, root tree, dir tree, 3 blobs
-    expect(await packedObjects(keeps[0]!.replace(/\.keep$/, ".idx"))).toEqual(expected);
-  });
-
-  it("pins every listed object when the runner buffers rev-list output", async () => {
-    await snapshot("draft");
+    },
     // A runner may ignore `onStdout` and return everything in `stdout`.
-    const buffering = revListVia((args, options) =>
-      storeGit(args, { ...options, onStdout: undefined }),
+    { arrives: "buffered by the runner", onStdout: () => undefined },
+  ])("pins every listed object when rev-list output arrives $arrives", async ({ onStdout }) => {
+    await snapshot("draft");
+    const rewritten = revListVia((args, options) =>
+      storeGit(args, { ...options, onStdout: onStdout(options) }),
     );
 
-    await pinStoreObjects(buffering, repository, TIMEOUT_MS);
+    await pinStoreObjects(rewritten, repository, TIMEOUT_MS);
 
     const keeps = (await readdir(packDir)).filter((name) => name.endsWith(".keep"));
     expect(keeps).toHaveLength(1);

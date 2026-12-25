@@ -1,7 +1,9 @@
 import { mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { GitRunner, GitRepository } from "../types.js";
+import type { GitRunner, GitRepository, GitRunOptions } from "../types.js";
+import { parseRefLines } from "../infra/git-parse.js";
 import type { RefSpec } from "../infra/git-parse.js";
+import { invoke } from "../infra/git-runner.js";
 import { storeEnv } from "./git-store.js";
 
 /** Durable "this store holds garbage" flag. A deleted ref can orphan packed
@@ -24,6 +26,22 @@ export async function markGcPending(storeDir: string): Promise<void> {
   } catch {
     // The deletion proceeds; a later trigger still gcs the store.
   }
+}
+
+/** The refs matching `patterns`; null when git fails or the listing is
+ *  malformed, which is never "no refs". It must read no object: one missing or
+ *  empty commit (a power cut) would fail the whole listing. */
+export async function listRefs(
+  git: GitRunner,
+  patterns: readonly string[],
+  options: GitRunOptions,
+): Promise<RefSpec[] | null> {
+  const listed = await invoke(
+    git,
+    ["for-each-ref", "--format=%(refname)%00%(objectname)", ...patterns],
+    options,
+  );
+  return listed.code === 0 && !listed.error ? parseRefLines(listed.stdout) : null;
 }
 
 /** Deletes refs in one `update-ref --stdin` batch, halving on failure so a

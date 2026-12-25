@@ -37,7 +37,7 @@ type Projection = {
   activeSessionLeaf: string | null;
 };
 
-export type RuntimeActionStateStoreOptions = {
+type RuntimeActionStateStoreOptions = {
   rootDirectory?: string;
   pid?: number;
   runtimeId?: string;

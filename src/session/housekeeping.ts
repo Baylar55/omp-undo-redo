@@ -1,9 +1,10 @@
-import { readdir, stat } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AnyContext } from "../host-contract.js";
 import { expireGitSessionHistories } from "../history/retention.js";
 import { track } from "../infra/async.js";
+import { pathExists } from "../infra/fs.js";
 import { canonicalCwd, checkpointNamespace, storeRootDirectory } from "../infra/paths.js";
 import { evictStalePrivateRepos, storeSource } from "../store/maintenance/eviction.js";
 import { removeStaleGitLocks, runCaptureGc, storeNeedsGc } from "../store/maintenance/gc.js";
@@ -40,6 +41,13 @@ export function isMainSession(services: ExtensionServices, ctx: AnyContext): boo
   services.flags.servesMainSession = true;
   void startBootHousekeeping(services);
   return true;
+}
+
+/** Every session's finalizes still running. They never reject. */
+export function pendingFinalizes(services: ExtensionServices): Promise<void>[] {
+  return [...services.sessions.values()].flatMap((s) =>
+    s.finalize === undefined ? [] : [s.finalize],
+  );
 }
 
 /** Work touching snapshot stores is in flight: eviction defers to it. */
@@ -202,9 +210,7 @@ export async function runShutdownHousekeeping(
   await teardown.catch(() => undefined);
   await Promise.allSettled([
     ...services.activeOperations,
-    ...[...services.sessions.values()].flatMap((s) =>
-      s.finalize === undefined ? [] : [s.finalize],
-    ),
+    ...pendingFinalizes(services),
     ...services.housekeepingOperations,
   ]);
   await Promise.allSettled([...services.expirationPromises.values()]);
@@ -219,11 +225,7 @@ export async function runShutdownHousekeeping(
       if (!entry.repository || !entry.git) return;
       const { repository } = entry;
       if (!services.gcQueue.takeCounted(gcKey(repository))) return;
-      try {
-        await stat(repository.storeDir);
-      } catch {
-        return;
-      }
+      if (!(await pathExists(repository.storeDir))) return;
       await services.gcQueue.schedule(repository, runCaptureGc);
     }),
   );

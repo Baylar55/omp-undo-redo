@@ -2,10 +2,6 @@ import { rm, utimes } from "node:fs/promises";
 import type { GitRepository, SnapshotIndexLease } from "../types.js";
 import { checkpointNamespace } from "../infra/paths.js";
 
-/** Every pool alive in this module instance, for the test-only
- *  `releaseAllPersistentSnapshotIndices`. */
-const livePools = new Set<IndexLeasePool>();
-
 export function persistentIndexKey(repository: GitRepository, sessionId: string): string {
   return `${repository.worktree}\u0000${checkpointNamespace(sessionId)}`;
 }
@@ -32,17 +28,6 @@ export function persistentIndexKey(repository: GitRepository, sessionId: string)
 export class IndexLeasePool {
   private readonly persistentSnapshotIndices = new Map<string, SnapshotIndexLease>();
   private readonly leasesInUse = new Map<SnapshotIndexLease, string>();
-
-  constructor() {
-    livePools.add(this);
-  }
-
-  /** Drops this pool from `livePools` once its extension copy shut down and
-   *  released its leases, so long-lived processes do not keep one pool per
-   *  finished subagent copy. */
-  dispose(): void {
-    livePools.delete(this);
-  }
 
   /** Releases the leases, idle or checked out, of `sessionIds` only.
    *  `inUse: false` keeps the checked-out ones, which a running git may still
@@ -130,11 +115,4 @@ export class IndexLeasePool {
   leaseKeyInUse(lease: SnapshotIndexLease): string | undefined {
     return this.leasesInUse.get(lease);
   }
-}
-
-/** Releases every lease of every pool in this process, idle or checked out.
- *  Only for a process that hosts no other live copy of the extension: test
- *  workers, whose sessions never shut down. */
-export async function releaseAllPersistentSnapshotIndices(): Promise<void> {
-  await Promise.all([...livePools].map((pool) => pool.releaseAll()));
 }

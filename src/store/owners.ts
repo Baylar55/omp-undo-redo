@@ -4,11 +4,9 @@ import { hostname as systemHostname } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { GitRepository, GitRunner, OwnershipMode } from "../types.js";
-import { parseRefLines } from "../infra/git-parse.js";
 import type { RefSpec } from "../infra/git-parse.js";
-import { invoke } from "../infra/git-runner.js";
 import { renameWithRetry, writeExclusive } from "../infra/fs.js";
-import { deleteRefsBatched, markGcPending } from "./refs.js";
+import { deleteRefsBatched, listRefs, markGcPending } from "./refs.js";
 import { isCanonicalUuid } from "./host-identity.js";
 import type { HostIdentity } from "./host-identity.js";
 
@@ -31,13 +29,13 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const CHECKPOINT_ID_PATTERN = /^[0-9a-f]{16}$/;
 const OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-export interface ParsedCheckpointRef {
+interface ParsedCheckpointRef {
   ownerId: string;
   checkpointId: string;
   phase: "before" | "after";
 }
 
-export interface CheckpointOwnerLease {
+interface CheckpointOwnerLease {
   schemaVersion: 1;
   ownerId: string;
   hostId: string;
@@ -47,9 +45,9 @@ export interface CheckpointOwnerLease {
   startedAt: string;
 }
 
-export type LeaseClassification = "alive" | "remote" | "stale" | "unknown";
+type LeaseClassification = "alive" | "remote" | "stale" | "unknown";
 
-export interface LivenessOptions {
+interface LivenessOptions {
   currentOwnerId: string;
   currentHostId: string | null;
   currentHostname: string;
@@ -57,7 +55,7 @@ export interface LivenessOptions {
   probePid?: (pid: number) => void;
 }
 
-export interface OwnerRegistryOptions {
+interface OwnerRegistryOptions {
   ownerId?: string;
   hostIdentity?: HostIdentity;
   hostname?: string;
@@ -214,14 +212,10 @@ async function enumerateOwnerRefs(
   ownerId: string,
   timeoutMs: number,
 ): Promise<RefSpec[] | null> {
-  const prefix = `${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/`;
-  const result = await invoke(
-    git,
-    ["for-each-ref", "--format=%(refname)%00%(objectname)", prefix],
-    { env: { GIT_DIR: repository.storeDir }, timeoutMs },
-  );
-  if (result.error || result.code !== 0) return null;
-  const refs = parseRefLines(result.stdout);
+  const refs = await listRefs(git, [`${CHECKPOINT_OWNER_REF_ROOT}/${ownerId}/`], {
+    env: { GIT_DIR: repository.storeDir },
+    timeoutMs,
+  });
   if (!refs) return null;
   for (const { ref, expectedHash } of refs) {
     const parsed = parseCheckpointOwnerRef(ref);
