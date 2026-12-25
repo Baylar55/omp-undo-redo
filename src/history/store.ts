@@ -69,6 +69,8 @@ export class SessionHistoryStore {
    *  still be good, so `save` refuses to overwrite it with the rebuilt history
    *  until a load succeeds. */
   private frozen = false;
+  /** As the last load found them; every save writes them back. */
+  private otherWorktrees: StoredHistory["otherWorktrees"];
 
   constructor(
     private readonly sessionId: string,
@@ -80,6 +82,7 @@ export class SessionHistoryStore {
    *  stored history is adopted when this session has none. */
   async load(reader: SessionReader, predecessorId?: string): Promise<HistoryLoadResult> {
     this.frozen = false;
+    this.otherWorktrees = undefined;
     const sessionHash = checkpointNamespace(this.sessionId);
     const dir = historyDirectory(this.repository);
     const tombstoneFile = tombstonePath(this.repository, this.sessionId);
@@ -115,6 +118,7 @@ export class SessionHistoryStore {
         if (typeof schema === "number" && schema > HISTORY_SCHEMA_CURRENT) this.frozen = true;
         return { status: "unavailable", reason: "unusable" };
       }
+      this.otherWorktrees = parsed.otherWorktrees;
       const refPrefix = historyRefPrefix(parsed.sessionHash);
       const refs = await existingRefs(this.git, this.repository, refPrefix);
       if (refs === null) {
@@ -147,7 +151,8 @@ export class SessionHistoryStore {
         return { status: "unavailable", reason: "unusable" };
 
       if (checkpoints.length === 0 && effectiveLeaf(reader) !== null) {
-        return { status: "unavailable", reason: "unusable" };
+        const reason = parsed.otherWorktrees ? "other_worktree" : "unusable";
+        return { status: "unavailable", reason };
       }
 
       // Refresh lastAccessedAt without persisting the runtime-mapped
@@ -251,6 +256,7 @@ export class SessionHistoryStore {
       checkpoints,
       currentIndex,
       lastAccessedAt: new Date().toISOString(),
+      otherWorktrees: this.otherWorktrees,
     });
     await writeJsonAtomic(
       historyDirectory(this.repository),
@@ -263,7 +269,7 @@ export class SessionHistoryStore {
     if (this.frozen) throw new Error("history load failed; refusing to overwrite stored history");
     const directory = historyDirectory(this.repository);
     const path = historyPath(this.repository, this.sessionId);
-    if (state.checkpoints.length === 0) {
+    if (state.checkpoints.length === 0 && !this.otherWorktrees) {
       await rm(path, { force: true }).catch(() => undefined);
       return;
     }

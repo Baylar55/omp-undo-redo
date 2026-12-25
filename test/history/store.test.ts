@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import type * as Fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionHistoryStore } from "../../src/history/store.js";
 import type { GitRepository, GitRunner, SessionOnlyCheckpoint } from "../../src/types.js";
 
@@ -71,6 +71,60 @@ it("adopts the history a session continues although a brief lock fails the first
   expect(await store("continuation").load(reader, "session")).toEqual({
     status: "loaded",
     state: { checkpoints: [turn(null, "r1")], currentIndex: 0 },
+  });
+});
+
+describe("a session used in two linked worktrees", () => {
+  const linked = () =>
+    new SessionHistoryStore(
+      "session",
+      { ...repository, worktree: "linked", gitDir: join(repository.gitDir, "worktrees", "linked") },
+      git,
+    );
+
+  it("keeps the turns of both", async () => {
+    const inLinked = linked();
+    expect(await inLinked.load(reader)).toEqual({
+      status: "unavailable",
+      reason: "other_worktree",
+    });
+    const linkedState = { checkpoints: [turn(null, "r1"), turn("r1", "r2")], currentIndex: 1 };
+    await inLinked.save(linkedState);
+
+    const back = store("session");
+    const mainState = { checkpoints: [turn(null, "r1")], currentIndex: 0 };
+    expect(await back.load(reader)).toEqual({ status: "loaded", state: mainState });
+    // Neither a save nor the emptied history of one drops the other's.
+    await back.save(mainState);
+    await back.save({ checkpoints: [], currentIndex: -1 });
+    expect(await linked().load(reader)).toEqual({ status: "loaded", state: linkedState });
+  });
+
+  it("drops the redo of the worktree it left", async () => {
+    const rows = [turn(null, "r1"), turn("r1", "r2")];
+    await store("session").save({ checkpoints: rows, currentIndex: 0 });
+    const inLinked = linked();
+    await inLinked.load(reader);
+    await inLinked.save({ checkpoints: rows, currentIndex: 1 });
+    expect(await store("session").load(reader)).toEqual({
+      status: "loaded",
+      state: { checkpoints: [rows[0]], currentIndex: 0 },
+    });
+  });
+
+  it("gives up the other worktree's turns before its own when the file is full", async () => {
+    const padding = "x".repeat(50_000);
+    const rows = Array.from({ length: 30 }, (_, i) => turn(`p${i}-${padding}`, `l${i}-${padding}`));
+    const full = { checkpoints: rows, currentIndex: 29 };
+    await store("session").save(full);
+    const inLinked = linked();
+    await inLinked.load(reader);
+    await inLinked.save(full);
+    expect(await linked().load(reader)).toEqual({ status: "loaded", state: full });
+    expect(await store("session").load(reader)).toEqual({
+      status: "unavailable",
+      reason: "other_worktree",
+    });
   });
 });
 

@@ -251,7 +251,9 @@ export interface ExpirationTombstone {
 export type HistoryLoadResult =
   | { status: "loaded"; state: NavigationState }
   | { status: "expired" }
-  | { status: "unavailable"; reason?: "missing" | "unusable" };
+  /** `other_worktree`: all of the session's stored turns were made in other
+   *  linked worktrees, and stay stored for those. */
+  | { status: "unavailable"; reason?: "missing" | "unusable" | "other_worktree" };
 
 export type PendingTurnCheckpoint = PendingGitCheckpoint | PendingSessionCheckpoint;
 

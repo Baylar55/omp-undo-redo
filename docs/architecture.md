@@ -269,6 +269,12 @@ are reconstructed from the active session branch as session-only checkpoints, wi
 outgrows it keeps the checkpoint at the cursor and drops the oldest turns first; their snapshots
 stay until retention removes the session.
 
+Linked worktrees share a store, so a session used in several has one file for all of them: the turns
+of the worktree saved last at the top level, where 1.8.1 and older read them, the others' in
+`otherWorktrees`. A load takes the turns of its own worktree and every save writes the others' back,
+without their redo. When the file is full they are dropped first. A process that has the session open
+in one worktree while another process saves it in a second one still overwrites that save.
+
 OMP 18.20+ moves a session it cannot keep writing (another live process holds its file, or the
 file changed on disk) to a new session id with no event; the new header's `continuationOf` names
 the old id, and `/resume` of the old session opens the copy. Every handler reads the id through
@@ -297,8 +303,6 @@ turns are session-only, the old folder's stored history keeps its turns but lose
 liveness marker is released. Moving within one worktree keeps the navigation. While the old folder's
 last turn is still finalizing after 3 s, a new turn is recorded session-only, a command refuses, and
 the next one tries again. A turn is always recorded in the navigation of the folder it started in.
-Linked worktrees share a store, so the first save after a move between them replaces the history
-file and the turns of the worktree left stay session-only after moving back.
 
 Before restoring files, `/undo` and `/redo` save a restore intent next to the history. On the next
 load `session/recovery.ts` checks whether the restore patch still applies from either snapshot:

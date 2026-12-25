@@ -271,11 +271,13 @@ export async function initializeNavigation(
       if (ctx.ui?.notify) {
         ctx.ui.notify(HISTORY_EXPIRED_NOTICE, "warning");
       }
-    } else if (loadResult?.status === "unavailable" && loadResult.reason === "unusable") {
+    } else if (loadResult?.status === "unavailable" && loadResult.reason !== "missing") {
       restored = null;
       if (ctx.ui?.notify) {
-        // After a move the file is usually fine, but a linked worktree's.
-        ctx.ui.notify(left ? HISTORY_MOVED_NOTICE : HISTORY_UNLOADABLE_NOTICE, "warning");
+        ctx.ui.notify(
+          loadResult.reason === "other_worktree" ? HISTORY_MOVED_NOTICE : HISTORY_UNLOADABLE_NOTICE,
+          "warning",
+        );
       }
     } else {
       restored = null;

@@ -211,7 +211,7 @@ describe("a session moved to another folder", () => {
     ]);
   });
 
-  it("keeps undo conversation-only after moving back from a linked worktree", async () => {
+  it("restores a worktree's files again once the session moved back from a linked one", async () => {
     const main = await repository();
     const linked = await linkedWorktree(main);
     const { ctx, turn, run } = await startSession(main, "move-back-linked");
@@ -220,15 +220,14 @@ describe("a session moved to another folder", () => {
     await turn("two", "two\n");
     ctx.cwd = main;
     expect(await run("undo")).toMatch(CONVERSATION_ONLY);
-    expect(await run("undo")).toMatch(CONVERSATION_ONLY);
+    expect(await run("undo")).toMatch(RESTORED);
     expect([ctx.leaf, await read(main), await read(linked)]).toEqual([
       "one-prompt",
-      "one\n",
+      "base\n",
       "two\n",
     ]);
     const warnings = ctx.ui.notifications.filter((n) => n.level === "warning");
     expect(warnings.map((n) => n.message)).toEqual([
-      expect.stringContaining("moved to another folder"),
       expect.stringContaining("moved to another folder"),
     ]);
   });
