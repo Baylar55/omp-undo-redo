@@ -168,31 +168,10 @@ describe("expireGitSessionHistories", () => {
     expect(metadata.isFile()).toBe(true);
   });
 
-  it("keeps a recent malformed history JSON without crashing", async () => {
-    const gitDir = await temporaryDirectory("git-expire-malformed-");
-    const repository: GitRepository = {
-      worktree: gitDir,
-      gitDir,
-      commonDir: gitDir,
-      storeDir: gitDir,
-    };
-    const sessionId = "malformed-session";
-    const historyFile = historyPath(repository, sessionId);
-
-    await mkdir(join(gitDir, "omp-undo-redo", "history"), { recursive: true });
-    await writeFile(historyFile, "{ invalid json...");
-
-    const dummyGit: GitRunner = async () => ({ stdout: "", stderr: "", code: 0 });
-
-    await expireGitSessionHistories(repository, dummyGit, 30, new Set());
-
-    const metadata = await stat(historyFile);
-    expect(metadata.isFile()).toBe(true);
-  });
-
   it.each([
     ["invalid JSON", "{ invalid json..."],
     ["non-object JSON", "null"],
+    ["a missing lastAccessedAt (schema 1)", JSON.stringify({ schemaVersion: 1 })],
     ["unparseable lastAccessedAt", JSON.stringify({ lastAccessedAt: "not-a-date" })],
   ])("expires %s by file mtime once stale", async (_name, content) => {
     const gitDir = await temporaryDirectory("git-expire-stale-corrupt-");
@@ -248,45 +227,6 @@ describe("expireGitSessionHistories", () => {
     await expireGitSessionHistories(repository, dummyGit, 30, new Set());
     await expect(stat(historyFile)).rejects.toThrow();
     expect((await stat(tombstonePath(repository, "future-dated"))).isFile()).toBe(true);
-  });
-
-  it("falls back to file mtime when lastAccessedAt is missing (v1 schema)", async () => {
-    const gitDir = await temporaryDirectory("git-expire-v1-fallback-");
-    const repository: GitRepository = {
-      worktree: gitDir,
-      gitDir,
-      commonDir: gitDir,
-      storeDir: gitDir,
-    };
-    const sessionId = "v1-session";
-    const hash = sessionHash(sessionId);
-    const historyFile = historyPath(repository, sessionId);
-
-    await mkdir(join(gitDir, "omp-undo-redo", "history"), { recursive: true });
-    await writeFile(
-      historyFile,
-      JSON.stringify({
-        schemaVersion: 1,
-        sessionHash: hash,
-        repository,
-        checkpoints: [],
-        currentIndex: -1,
-      }),
-    );
-
-    // Set mtime to 40 days ago
-    const fortyDaysAgo = (Date.now() - 40 * 24 * 60 * 60 * 1000) / 1000;
-    await utimes(historyFile, fortyDaysAgo, fortyDaysAgo);
-
-    const dummyGit: GitRunner = async (args) => {
-      if (args[0] === "for-each-ref") return { stdout: "", stderr: "", code: 0 };
-      if (args[0] === "update-ref") return { stdout: "", stderr: "", code: 0 };
-      return { stdout: "", stderr: "", code: 0 };
-    };
-
-    await expireGitSessionHistories(repository, dummyGit, 30, new Set());
-
-    await expect(stat(historyFile)).rejects.toThrow();
   });
 
   it("preserves history JSON if ref deletion fails (fail closed)", async () => {

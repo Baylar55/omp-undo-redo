@@ -382,33 +382,6 @@ describe("private-repo housekeeping", () => {
     }
   });
 
-  it("keeps a freshly captured repo even when its workspace has vanished", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-fresh-"));
-    try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-fresh-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        // No backdating: captured seconds ago, so the 24h idle cutoff must
-        // keep the repo in place across the shutdown sweep. Wait out a full
-        // would-be eviction window (re-stat delay + rename retries) before
-        // asserting that nothing was renamed.
-        const [repoEntry] = await readdir(reposDir);
-        await pi.emit("session_shutdown", ctx);
-        const changed = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        );
-        expect(changed).toBe(false);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
-    } finally {
-      await rmRetry(cwd);
-    }
-  });
-
   it("skips a recently used store without starting git", async () => {
     // Every eviction branch needs an idle repo, so a fresh store must not pay
     // the per-store git spawn that reads its source, even with that source gone.

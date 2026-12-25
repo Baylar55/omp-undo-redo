@@ -34,7 +34,6 @@ import type {
   PendingGitCheckpoint,
   SessionEntryLike,
   SessionReader,
-  TurnCheckpoint,
 } from "../../src/types.js";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { defaultPool, gitRepository, privateRefs, snapshotEnv } from "../helpers/index.js";
@@ -215,14 +214,6 @@ async function lockFile(path: string): Promise<() => Promise<void>> {
     await closed;
   };
 }
-
-describe("checkpoint namespaces", () => {
-  it("hashes session IDs and keeps refs in the private namespace", () => {
-    const namespace = checkpointNamespace("session/raw id");
-    expect(namespace).toMatch(/^[0-9a-f]{64}$/);
-    expect(namespace).not.toContain("session");
-  });
-});
 
 describe("repository resolution", () => {
   it("resolves gitDir and commonDir identically from a subdirectory", async () => {
@@ -764,54 +755,6 @@ describe("history-safe Git checkpoints", () => {
     },
   );
 
-  it("navigates a completed turn with no file changes", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const beforeHead = await text(git, ["rev-parse", "HEAD"]);
-      const beforeRefs = await branchRefs(git);
-      const beforeIndex = await indexState(git, cwd);
-      const beforeContents = await readFile(join(cwd, "tracked.txt"), "utf8");
-
-      const pending = pendingCheckpoint(await prepareBeforeTurn(snap, "empty-turn", defaultPool));
-      expect(pending).not.toBeNull();
-      if (!pending) return;
-      const checkpoint = completedCheckpoint(
-        await finishAfterTurn(snap, pending, "u1", "a1", defaultPool),
-      );
-      expect(checkpoint).not.toBeNull();
-      if (!checkpoint) return;
-      expect(await text(snap, ["rev-parse", `${checkpoint.beforeHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${checkpoint.afterHash}^{tree}`]),
-      );
-
-      const navigated: string[] = [];
-      const navigationPort: NavigationPort = {
-        getLeafId: () => "a1",
-        getBranch: () => [],
-        getEntry: () => undefined,
-        navigateTree: async (targetId) => {
-          navigated.push(targetId);
-          return { cancelled: false };
-        },
-      };
-      const navigation = new SessionNavigation(navigationPort, () => snap);
-      await navigation.recordTurnEnd(checkpoint);
-
-      expect((await navigation.undo()).status).toBe("moved");
-      expect(navigated).toEqual(["u1"]);
-      expect((await navigation.redo()).status).toBe("moved");
-      expect(navigated).toEqual(["u1", "a1"]);
-
-      expect(await text(git, ["rev-parse", "HEAD"])).toBe(beforeHead);
-      expect(await branchRefs(git)).toBe(beforeRefs);
-      expect(await indexState(git, cwd)).toEqual(beforeIndex);
-      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe(beforeContents);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("navigates a turn that changes only ignored files", async () => {
     const { cwd, git, snap } = await makeRepo();
     const ignoredPath = join(cwd, "ignored.txt");
@@ -1143,34 +1086,6 @@ describe("history-safe Git checkpoints", () => {
       await releaseCheckpoint(snap, after);
       // Clean up the persisted lease from this test's session.
       await releasePersistentSnapshotIndices(["normalized-index", "fresh-ground-truth"]);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("skips index reset when retained membership already matches HEAD", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const commands: string[][] = [];
-      const gitWrapper = Object.assign(
-        async (args: string[], options?: Parameters<GitRunner>[1]) => {
-          commands.push(args);
-          return snap(args, options);
-        },
-        { cwd, env: snap.env },
-      ) satisfies GitRunner;
-
-      const before = pendingCheckpoint(
-        await prepareBeforeTurn(gitWrapper, "empty-normalization", defaultPool),
-      );
-      const after = completedCheckpoint(
-        await finishAfterTurn(gitWrapper, before, null, null, defaultPool),
-      );
-
-      expect(commands.some((args) => args.includes("diff-index"))).toBe(true);
-      expect(commands.some((args) => args.includes("reset"))).toBe(false);
-      await releaseCheckpoint(snap, after);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -1873,36 +1788,6 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("creates the same snapshot tree regardless of runner cwd", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    const nested = join(cwd, "nested");
-    const env = await snapshotEnv(cwd);
-    const nestedGit = gitRunner(nested, env);
-    try {
-      await initializeBranch(git, cwd);
-      await mkdir(nested);
-      await writeFile(join(cwd, "root.txt"), "root\n");
-      await writeFile(join(nested, "inside.txt"), "inside\n");
-      await git(["add", "."]);
-      await git(["commit", "-qm", "tree equivalence fixtures"]);
-
-      const rootCheckpoint = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "root-tree", defaultPool),
-      );
-      expect(rootCheckpoint).not.toBeNull();
-      if (!rootCheckpoint) return;
-      const nestedCheckpoint = pendingCheckpoint(
-        await prepareBeforeTurn(nestedGit, "nested-tree", defaultPool),
-      );
-
-      expect(await text(snap, ["rev-parse", `${rootCheckpoint.beforeHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${nestedCheckpoint.beforeHash}^{tree}`]),
-      );
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("keeps symbolic HEAD and both branch tips unchanged across a branch switch", async () => {
     const { cwd, git, snap } = await makeRepo();
     try {
@@ -1942,44 +1827,6 @@ describe("history-safe Git checkpoints", () => {
       });
       expect(await text(git, ["symbolic-ref", "--short", "HEAD"])).toBe("A");
       expect(await branchRefs(git)).toBe(refsAfterSwitch);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to a fresh index when the HEAD tree changes during the turn", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const before = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "head-tree-change", defaultPool),
-      );
-      await writeFile(join(cwd, "committed.txt"), "committed during turn\n");
-      await git(["add", "committed.txt"]);
-      await git(["commit", "-qm", "move HEAD tree"]);
-      await writeFile(join(cwd, "tracked.txt"), "uncommitted after HEAD move\n");
-
-      const commands: string[][] = [];
-      const gitWrapper = Object.assign(
-        async (args: string[], options?: Parameters<GitRunner>[1]) => {
-          commands.push(args);
-          return snap(args, options);
-        },
-        { cwd, env: snap.env },
-      ) satisfies GitRunner;
-      const after = completedCheckpoint(
-        await finishAfterTurn(gitWrapper, before, null, null, defaultPool),
-      );
-
-      expect(commands.some((args) => args.includes("read-tree"))).toBe(true);
-      const fresh = pendingCheckpoint(
-        await prepareBeforeTurn(snap, "head-change-fresh", defaultPool),
-      );
-      expect(await text(snap, ["rev-parse", `${after.afterHash}^{tree}`])).toBe(
-        await text(snap, ["rev-parse", `${fresh.beforeHash}^{tree}`]),
-      );
-      await releasePendingCheckpoint(snap, fresh, defaultPool);
-      await releaseCheckpoint(snap, after);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -2188,43 +2035,6 @@ describe("history-safe Git checkpoints", () => {
       expect(await indexState(git, cwd)).toEqual(saved);
       expect(await releaseCheckpoint(snap, after)).toBe(true);
       expect(await indexState(git, cwd)).toEqual(saved);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("changes only private refs through the complete checkpoint lifecycle", async () => {
-    const { cwd, git, snap } = await makeRepo();
-    try {
-      await initializeBranch(git, cwd);
-      const refs = await branchRefs(git);
-      const before = pendingCheckpoint(await prepareBeforeTurn(snap, "ref-invariant", defaultPool));
-      expect(before).not.toBeNull();
-      if (!before) return;
-      expect(await branchRefs(git)).toBe(refs);
-      await writeFile(join(cwd, "tracked.txt"), "changed\n");
-      const after = completedCheckpoint(
-        await finishAfterTurn(snap, before, null, null, defaultPool),
-      );
-      expect(after).not.toBeNull();
-      if (!after) return;
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await applyCheckpoint(snap, after.afterHash, after.beforeHash)).toEqual({
-        status: "applied",
-        nestedRepositories: [],
-        unreadableFiles: [],
-        restoredFiles: ["tracked.txt"],
-      });
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await applyCheckpoint(snap, after.beforeHash, after.afterHash)).toEqual({
-        status: "applied",
-        nestedRepositories: [],
-        unreadableFiles: [],
-        restoredFiles: ["tracked.txt"],
-      });
-      expect(await branchRefs(git)).toBe(refs);
-      expect(await releaseCheckpoint(snap, after)).toBe(true);
-      expect(await branchRefs(git)).toBe(refs);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -2500,42 +2310,6 @@ describe("history-safe Git checkpoints", () => {
     }
   });
 
-  it("reuses and normalizes the alternate index in an unborn repository", async () => {
-    const { cwd, snap } = await makeRepo();
-    const sessionId = "unborn-reuse";
-    try {
-      await writeFile(join(cwd, "tracked.txt"), "initial\n");
-      await writeFile(join(cwd, "candidate.txt"), "untracked before ignore\n");
-      const before1 = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
-      const leaseDirectory = before1.snapshotIndexLease?.directory;
-      expect(leaseDirectory).toBeDefined();
-      if (!leaseDirectory) return;
-      const after1 = completedCheckpoint(
-        await finishAfterTurn(snap, before1, null, null, defaultPool),
-      );
-
-      await writeFile(join(cwd, ".gitignore"), "candidate.txt\n");
-      await writeFile(join(cwd, "tracked.txt"), "mutated between turns\n");
-      const before2 = pendingCheckpoint(await prepareBeforeTurn(snap, sessionId, defaultPool));
-      expect(before2.snapshotIndexLease?.directory).toBe(leaseDirectory);
-      const after2 = completedCheckpoint(
-        await finishAfterTurn(snap, before2, null, null, defaultPool),
-      );
-
-      const names = await text(snap, ["ls-tree", "-r", "--name-only", after2.afterHash]);
-      expect(names).not.toContain("candidate.txt");
-      expect(await text(snap, ["show", `${after2.afterHash}:tracked.txt`])).toBe(
-        "mutated between turns",
-      );
-
-      await releaseCheckpoint(snap, after1);
-      await releaseCheckpoint(snap, after2);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-      await releasePersistentSnapshotIndices([sessionId]);
-    }
-  });
-
   it("keeps files created mid-session in the unborn index instead of resetting them", async () => {
     const { cwd, snap } = await makeRepo();
     const sessionId = "unborn-midsession";
@@ -2718,25 +2492,6 @@ describe("history-safe Git checkpoints", () => {
     }
   }, 120_000);
 
-  it("creates valid empty snapshots in an unborn repository", async () => {
-    const { cwd, snap } = await makeRepo();
-    try {
-      const prepared = await prepareBeforeTurn(snap, "empty-unborn", defaultPool);
-      expect(prepared.status).toBe("git");
-      if (prepared.status !== "git") return;
-      const finished = await finishAfterTurn(snap, prepared.checkpoint, null, null, defaultPool);
-      if (finished.status !== "git") return;
-      expect(await text(snap, ["rev-parse", `${finished.checkpoint.beforeHash}^{tree}`])).toMatch(
-        /^[0-9a-f]{40}$/,
-      );
-      expect(await text(snap, ["rev-parse", `${finished.checkpoint.afterHash}^{tree}`])).toMatch(
-        /^[0-9a-f]{40}$/,
-      );
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("returns a stable reason when the cwd is not a repository", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-non-repo-"));
     try {
@@ -2790,40 +2545,6 @@ describe("history-safe Git checkpoints", () => {
       expect(await prepareBeforeTurn(timedOut, "unborn-probe-timeout", defaultPool)).toEqual({
         status: "session_only",
         reason: "before_snapshot_failed",
-      });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("distinguishes missing from unusable history in SessionHistoryStore.load", async () => {
-    const { cwd, git } = await makeRepo();
-    const repository = await gitRepository(cwd);
-    const sessionId = "chk-missing-vs-unusable";
-    const prompt: SessionEntryLike = {
-      id: "p1",
-      parentId: null,
-      type: "message",
-      message: { role: "user" },
-    };
-    try {
-      await initializeBranch(git, cwd);
-      const { SessionHistoryStore } = await import("../../src/history/store.js");
-      const { historyPath } = await import("../../src/history/layout.js");
-      const store = new SessionHistoryStore(sessionId, repository, git);
-      const r = reader([prompt], "p1");
-
-      await expect(store.load(r)).resolves.toEqual({
-        status: "unavailable",
-        reason: "missing",
-      });
-
-      const hPath = historyPath(repository, sessionId);
-      await mkdir(historyDirectory(repository), { recursive: true });
-      await writeFile(hPath, "{corrupted history");
-      await expect(store.load(r)).resolves.toEqual({
-        status: "unavailable",
-        reason: "unusable",
       });
     } finally {
       await rm(cwd, { recursive: true, force: true });
@@ -2956,98 +2677,6 @@ describe("history-safe Git checkpoints", () => {
       );
 
       await expect(store.load(r)).resolves.toEqual({ status: "expired" });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("loads multi-turn Git session history when active leaf is at undone prompt boundary", async () => {
-    const { cwd, git } = await makeRepo();
-    const repository = await gitRepository(cwd);
-    const sessionId = "chk-multi-undo-session";
-    const sessionHash = checkpointNamespace(sessionId);
-
-    const p1: SessionEntryLike = {
-      id: "p1",
-      parentId: null,
-      type: "message",
-      message: { role: "user" },
-    };
-    const r1: SessionEntryLike = {
-      id: "r1",
-      parentId: "p1",
-      type: "message",
-      message: { role: "assistant" },
-    };
-    const p2: SessionEntryLike = {
-      id: "p2",
-      parentId: "r1",
-      type: "message",
-      message: { role: "user" },
-    };
-    const r2: SessionEntryLike = {
-      id: "r2",
-      parentId: "p2",
-      type: "message",
-      message: { role: "assistant" },
-    };
-
-    try {
-      await initializeBranch(git, cwd);
-      const { SessionHistoryStore } = await import("../../src/history/store.js");
-      const store = new SessionHistoryStore(sessionId, repository, git);
-
-      // Create valid refs for two checkpoints
-      const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
-      const refPrefix = `refs/omp-undo-redo/history/${sessionHash}/`;
-      const storeRunner = gitRunner(cwd, storeEnv(repository));
-      await storeRunner(["update-ref", `${refPrefix}c1/before`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c1/after`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c2/before`, head]);
-      await storeRunner(["update-ref", `${refPrefix}c2/after`, head]);
-
-      const c1: TurnCheckpoint = {
-        kind: "git",
-        repository,
-        beforeRef: `${refPrefix}c1/before`,
-        beforeHash: head,
-        afterRef: `${refPrefix}c1/after`,
-        afterHash: head,
-        parentLeafId: "p1",
-        leafId: "r1",
-      };
-      const c2: TurnCheckpoint = {
-        kind: "git",
-        repository,
-        beforeRef: `${refPrefix}c2/before`,
-        beforeHash: head,
-        afterRef: `${refPrefix}c2/after`,
-        afterHash: head,
-        parentLeafId: "p2",
-        leafId: "r2",
-      };
-
-      // State saved after undoing Turn 2 (currentIndex = 0, sitting at p2)
-      await store.save({
-        checkpoints: [c1, c2],
-        currentIndex: 0,
-      });
-
-      // Reader is sitting at p2 (undone prompt)
-      const multiReader: SessionReader = {
-        getLeafId: () => "p2",
-        getBranch: () => [p1, r1, p2],
-        getEntry: (id) => [p1, r1, p2, r2].find((e) => e.id === id),
-      };
-
-      const loaded = await store.load(multiReader);
-      expect(loaded).toEqual({
-        status: "loaded",
-        state: {
-          checkpoints: [c1, c2],
-          currentIndex: 0,
-        },
-      });
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

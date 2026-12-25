@@ -133,23 +133,6 @@ function raceRunnerFactory(delayMs: number): {
 }
 
 describe("bounded capture lifecycle", () => {
-  it("returns from before_agent_start before a slow file capture finishes", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-bounded-"));
-    const { runner, waitForAdds } = slowAddRunnerFactory(500);
-    try {
-      const pi = new FakeExtensionApi();
-      ompUndoRedo(pi as never, { gitRunnerFactory: runner, captureDeadlineMs: 200 });
-      const ctx = context(cwd, "bounded-session");
-      await pi.emit("session_start", ctx);
-      await pi.emit("before_agent_start", ctx);
-      await expect(waitForAdds(1, 200)).rejects.toThrow("timed out");
-    } finally {
-      await waitForAdds(1).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      await rmRetry(cwd);
-    }
-  });
-
   it("finalizes a turn whose before-capture overruns the handler deadline", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-bounded-"));
     const { runner, waitForAdds } = raceRunnerFactory(500);

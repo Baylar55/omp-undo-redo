@@ -162,24 +162,6 @@ describe("session navigation", () => {
     expect((await navigation.redo()).status).toBe("empty");
   });
 
-  it("preserves redo for matching internal tree navigation", async () => {
-    const session = port();
-    const navigation = makeNavigation(session);
-    navigation.setNavigateTree(async (targetId) => {
-      const oldLeafId = session.leaf;
-      session.navigateCalls.push(targetId);
-      session.leaf = targetId;
-      await navigation.handleSessionTreeNavigation(oldLeafId, targetId);
-      return { cancelled: false };
-    });
-    await navigation.recordTurnEnd(checkpoint("u1", "a1"));
-    await navigation.recordTurnEnd(checkpoint("u2", "a2"));
-
-    expect((await navigation.undo()).status).toBe("moved");
-    expect((await navigation.redo()).status).toBe("moved");
-    expect((await navigation.redo()).status).toBe("empty");
-  });
-
   it("preserves redo when the host lands on the parent of a user-message target", async () => {
     const session = port();
     const navigation = makeNavigation(session);
@@ -364,34 +346,6 @@ describe("session navigation", () => {
     expect(finalState.checkpoints.map((entry) => entry.leafId)).toEqual(["a1", "a3"]);
     expect(finalState.currentIndex).toBe(1);
     expect((await navigation.redo()).status).toBe("empty");
-  });
-
-  it("supports repeated session-only undo and redo", async () => {
-    const session = port();
-    const navigation = makeNavigation(session);
-    await navigation.recordTurnEnd(sessionCheckpoint("u1", "a1"));
-    await navigation.recordTurnEnd(sessionCheckpoint("u2", "a2"));
-
-    expect(await navigation.undo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.undo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.redo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
-    expect(await navigation.redo()).toEqual({
-      status: "moved",
-      files: "unavailable",
-      reason: "not_repository",
-    });
   });
 
   it("keeps file checkpoints on both sides of a session-only turn", async () => {

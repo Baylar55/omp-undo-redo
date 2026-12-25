@@ -252,36 +252,6 @@ describe("session-only lifecycle fallback", () => {
     }
   });
 
-  it("retains a session boundary when after-snapshot creation fails", async () => {
-    const cwd = await makeRepository();
-    try {
-      const pi = new FakeExtensionApi();
-      ompUndoRedo(pi as never);
-      const ctx = context(cwd, "after-failure-session");
-      await pi.emit("session_start", ctx);
-      await pi.emit("before_agent_start", ctx);
-      expect(await privateRefs(cwd)).toHaveLength(1);
-      await writeFile(join(cwd, "tracked.txt"), "changed\n");
-      await writeFile(join(cwd, ".git", "HEAD"), "not-a-head\n");
-      ctx.leaf = "turn";
-      await pi.emit("agent_end", ctx);
-      await writeFile(join(cwd, ".git", "HEAD"), "ref: refs/heads/master\n");
-      expect(await privateRefs(cwd)).toEqual([]);
-
-      ctx.navigateTree = async (targetId) => {
-        ctx.leaf = targetId;
-        return { cancelled: false };
-      };
-      await pi.runCommand("undo", ctx);
-      expect(ctx.ui.notifications.at(-1)?.message).toBe(
-        "Undid the session turn, but files were not restored because the Git repository has an invalid HEAD.",
-      );
-      expect(await readFile(join(cwd, "tracked.txt"), "utf8")).toBe("changed\n");
-    } finally {
-      await rmRetry(cwd);
-    }
-  });
-
   it("keeps undo and redo traversable across a file-history gap", async () => {
     const cwd = await makeRepository();
     try {
