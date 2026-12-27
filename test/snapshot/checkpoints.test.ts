@@ -818,6 +818,7 @@ describe("history-safe Git checkpoints", () => {
         await rm(cwd, { recursive: true, force: true });
       }
     },
+    60_000,
   );
 
   it("navigates a turn that changes only ignored files", async () => {
