@@ -18,6 +18,20 @@ const layer = (files, forbidden) => ({
   },
 });
 
+const synchronous = (file, selector) => ({
+  files: [file],
+  rules: {
+    "no-restricted-syntax": [
+      "error",
+      {
+        selector,
+        message:
+          "One synchronous step: an await would split it. See docs/architecture.md (Turn phases).",
+      },
+    ],
+  },
+});
+
 const ALL = [
   "**/infra/**",
   "**/store/**",
@@ -33,7 +47,7 @@ const above = (...allowed) => ALL.filter((p) => !allowed.includes(p));
 
 export default [
   {
-    ignores: ["dist/**", "coverage/**", "node_modules/**"],
+    ignores: ["dist/**", "coverage/**"],
   },
   {
     files: ["src/**/*.ts", "test/**/*.ts"],
@@ -52,23 +66,26 @@ export default [
     rules: {
       "no-console": "warn",
       "no-unused-vars": "off",
-      "@typescript-eslint/no-unused-vars": [
-        "error",
-        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
-      ],
+      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
       "@typescript-eslint/consistent-type-imports": "error",
       "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-unnecessary-type-assertion": "error",
       "@typescript-eslint/switch-exhaustiveness-check": "error",
     },
   },
-  layer(["src/types.ts", "src/host-contract.ts"], ALL),
+  layer(["src/types.ts", "src/shared-texts.ts", "src/host-contract.ts"], ALL),
   layer(["src/infra/**/*.ts"], above()),
   layer(["src/store/**/*.ts"], above("**/infra/**")),
   layer(["src/snapshot/**/*.ts"], above("**/infra/**", "**/store/**")),
   layer(["src/history/**/*.ts"], above("**/infra/**", "**/store/**")),
   layer(["src/runtime/**/*.ts"], above("**/infra/**")),
   layer(["src/session/**/*.ts"], ["**/host/**", "**/extension.js", "**/index.js"]),
+  synchronous("src/session/turn.ts", ":function[async=true]"),
+  synchronous(
+    "src/session/turn-end.ts",
+    "FunctionDeclaration[async=true][id.name=/^(agentEnd|beginFinalizeTurn|settleContinuation)$/]",
+  ),
   // host/ reaches session logic only through the SessionRegistry.
   layer(
     ["src/host/**/*.ts"],

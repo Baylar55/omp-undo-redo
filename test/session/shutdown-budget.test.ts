@@ -29,14 +29,16 @@ type Scenario = {
   hang: (args: readonly string[]) => boolean;
   /** `launch`: from the start. `second-turn`: from a second turn's capture,
    *  which then never settles. `shutdown`: from the shutdown, after a second
-   *  turn's capture left a pending checkpoint for it to release. */
-  arm: "launch" | "second-turn" | "shutdown";
+   *  turn's capture left a pending checkpoint for it to release. `held`: the
+   *  same, with that turn held open, so the shutdown takes its final snapshot. */
+  arm: "launch" | "second-turn" | "shutdown" | "held";
   prepare?: (storeDir: string) => Promise<void>;
 };
 
 /** One finished turn in a Git workspace, then a shutdown with the scenario's
  *  git commands held open. Asserts the shutdown fits the host cap and still
- *  removed every index lease and the runtime directory. */
+ *  removed every index lease and the runtime directory. A scenario whose git
+ *  command never runs times out: nothing hung, so nothing was tested. */
 async function shutdownWithHungGit({ hang, arm, prepare }: Scenario): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "omp-undo-redo-shutdown-"));
   const previous = {
@@ -78,15 +80,21 @@ async function shutdownWithHungGit({ hang, arm, prepare }: Scenario): Promise<vo
     await writeFile(join(cwd, "tracked.txt"), "changed\n");
     await pi.emit("agent_end", ctx);
     expect(indexDirectories.size).toBeGreaterThan(0);
-    if (arm === "second-turn") {
+    if (arm === "launch") {
+      // Background work of the session start: it must hang before the shutdown.
+      await reached.promise;
+    } else if (arm === "second-turn") {
       armed = true;
       ctx.leaf = "leaf2";
       // Not awaited: the capture never settles, and the turn waits on it.
       void pi.emit("before_agent_start", ctx);
       await reached.promise;
-    } else if (arm === "shutdown") {
+    } else {
       ctx.leaf = "leaf2";
       await pi.emit("before_agent_start", ctx);
+      if (arm === "held") {
+        await pi.emit("agent_end", ctx, { type: "agent_end", willContinue: true });
+      }
       armed = true;
     }
 
@@ -99,6 +107,8 @@ async function shutdownWithHungGit({ hang, arm, prepare }: Scenario): Promise<vo
       new Promise<number>((resolve) => setTimeout(() => resolve(Infinity), 6_000)),
     ]);
     expect(elapsed).toBeLessThan(HOST_SHUTDOWN_CAP_MS);
+    // `shutdown` and `held`: the shutdown itself starts the command that hangs.
+    await reached.promise;
     for (const directory of indexDirectories) expect(await exists(directory)).toBe(false);
     expect(await readdir(join(root, "runtime"))).toEqual([]);
   } finally {
@@ -138,5 +148,9 @@ describe("session_shutdown budget", () => {
 
   it("removes every index lease inside the host cap while all shutdown git hangs", async () => {
     await shutdownWithHungGit({ arm: "shutdown", hang: () => true });
+  }, 30_000);
+
+  it("cleans up inside the host cap while a held turn's final snapshot hangs", async () => {
+    await shutdownWithHungGit({ arm: "held", hang: (args) => args.includes("add") });
   }, 30_000);
 });

@@ -40,10 +40,6 @@ export function pathInside(root: string, path: string): string | null {
   return rel.replace(/\\/g, "/");
 }
 
-function basenameIsRuntime(value: string): boolean {
-  return value.endsWith(`${sep}runtime`) || value.endsWith("/runtime");
-}
-
 export function defaultStoreRoot(): string {
   return canonicalCwd(join(homedir(), ".omp", "omp-undo-redo"));
 }
@@ -53,7 +49,7 @@ export function storeRootDirectory(): string {
   if (explicit) return canonicalCwd(explicit);
   if (process.env.OMP_UNDO_REDO_RUNTIME_DIR) {
     const runtime = resolve(process.env.OMP_UNDO_REDO_RUNTIME_DIR);
-    return canonicalCwd(basenameIsRuntime(runtime) ? dirname(runtime) : runtime);
+    return canonicalCwd(runtime.endsWith(`${sep}runtime`) ? dirname(runtime) : runtime);
   }
   return defaultStoreRoot();
 }

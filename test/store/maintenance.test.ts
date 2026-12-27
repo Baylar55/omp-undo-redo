@@ -43,7 +43,10 @@ import {
   historyRefPrefix,
   releaseRefs,
 } from "../../src/store/refs.js";
-import { removeStalePackedRefsLock } from "../../src/store/maintenance/gc.js";
+import { removeStaleGitLocks } from "../../src/store/maintenance/gc.js";
+import { withStoreLock } from "../../src/store/maintenance/lock.js";
+import { sweepOrphanTempIndexes } from "../../src/store/maintenance/temp-sweep.js";
+import { IndexLeasePool } from "../../src/snapshot/index-leases.js";
 
 const testStoreRoot = join(tmpdir(), `omp-undo-redo-gc-store-${process.pid}`);
 process.env.OMP_UNDO_REDO_STORE_DIR = testStoreRoot;
@@ -76,14 +79,17 @@ async function withHermeticStore(run: (reposDir: string) => Promise<void>): Prom
 
 /** Backdates a whole repo past the 24h eviction idle cutoff: lastActivityMs
  *  also reads the owner leases and heartbeats under `omp-undo-redo/`. A sweep
- *  still running may rename the repo away meanwhile, which is not an error. */
-async function backdateRepo(gitDir: string): Promise<void> {
+ *  still running may rename the repo away meanwhile, which is not an error.
+ *  Not `readdir`'s `recursive`: a store lock released during the listing fails
+ *  all of it, and nothing would be backdated. */
+async function backdateRepo(directory: string): Promise<void> {
   const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
-  const children = await readdir(gitDir, { recursive: true }).catch(() => [] as string[]);
-  for (const child of children) {
-    await utimes(join(gitDir, child), stale, stale).catch(() => undefined);
+  for (const child of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
+    const path = join(directory, child.name);
+    if (child.isDirectory()) await backdateRepo(path);
+    else await utimes(path, stale, stale).catch(() => undefined);
   }
-  await utimes(gitDir, stale, stale).catch(() => undefined);
+  await utimes(directory, stale, stale).catch(() => undefined);
 }
 
 /** Polls until predicate holds or the window lapses (housekeeping runs
@@ -348,31 +354,54 @@ describe("private-repo housekeeping", () => {
     });
   }, 30000);
 
-  it("keeps a freshly captured repo even when its workspace has vanished", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-fresh-"));
+  it("temp sweep spares index leases, idle or in use, once their pool touched them", async () => {
+    const pool = new IndexLeasePool();
+    const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    const leases = await Promise.all(
+      ["idle", "in-use"].map(async (key) => {
+        const directory = await mkdtemp(join(tmpdir(), `omp-undo-redo-index-${key}-lease-`));
+        const lease = { directory, indexPath: join(directory, "index"), baseTree: "0".repeat(40) };
+        pool.markLeaseInUse(lease, key);
+        return lease;
+      }),
+    );
     try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-fresh-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        // No backdating: captured seconds ago, so the 24h idle cutoff must
-        // keep the repo in place across the shutdown sweep. Wait out a full
-        // would-be eviction window (re-stat delay + rename retries) before
-        // asserting that nothing was renamed.
-        const [repoEntry] = await readdir(reposDir);
-        await pi.emit("session_shutdown", ctx);
-        const changed = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        );
-        expect(changed).toBe(false);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
+      await pool.returnLeaseToPool(leases[0]);
+      for (const { directory } of leases) await utimes(directory, stale, stale);
+      await pool.touchLeases();
+      for (const { directory } of leases) {
+        expect((await stat(directory)).mtimeMs).toBeGreaterThan(stale.getTime());
+      }
+      await sweepOrphanTempIndexes();
+      for (const { directory } of leases) expect((await stat(directory)).isDirectory()).toBe(true);
     } finally {
-      await rmRetry(cwd);
+      await Promise.all(
+        leases.map(({ directory }) => rm(directory, { recursive: true, force: true })),
+      );
     }
+  });
+
+  it("skips a recently used store without starting git", async () => {
+    // Every eviction branch needs an idle repo, so a fresh store must not pay
+    // the per-store git spawn that reads its source, even with that source gone.
+    await withHermeticStore(async (reposDir) => {
+      const repoEntry = `${"d".repeat(64)}.git`;
+      const gitDir = join(reposDir, repoEntry);
+      await mkdir(gitDir, { recursive: true });
+      await createGitRunner(reposDir)([
+        "config",
+        "--file",
+        join(gitDir, "config"),
+        "core.worktree",
+        join(tmpdir(), `omp-undo-redo-gone-${randomUUID()}`),
+      ]);
+      const gitRunnerFactory = vi.fn((cwd: string, env?: Record<string, string>) =>
+        createGitRunner(cwd, env ? { env } : undefined),
+      );
+      await evictStalePrivateRepos(gitRunnerFactory, () => false);
+      expect(gitRunnerFactory).not.toHaveBeenCalled();
+      expect(await readdir(reposDir)).toEqual([repoEntry]);
+    });
   });
 
   it("evicts a repo whose gc.pid is crash debris older than the idle cutoff", async () => {
@@ -459,23 +488,12 @@ describe("private-repo housekeeping", () => {
         const worktree = join(parent, "C# proj; 2");
         await mkdir(worktree);
         const repoEntry = `${"e".repeat(64)}.git`;
-        const gitDir = join(reposDir, repoEntry);
-        await mkdir(gitDir, { recursive: true });
-        await createGitRunner(reposDir)([
-          "config",
-          "--file",
-          join(gitDir, "config"),
-          "core.worktree",
-          worktree,
-        ]);
+        const gitDir = await idleStore(reposDir, repoEntry, [["core.worktree", worktree]]);
         expect(await readFile(join(gitDir, "config"), "utf8")).toContain('"');
-        await backdateRepo(gitDir);
-        ompUndoRedo(new FakeExtensionApi() as never, {});
-        const changed = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        );
-        expect(changed).toBe(false);
+        expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+        // The live workspace alone kept it: without one the same store goes.
+        await rm(worktree, { recursive: true });
+        expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
       } finally {
         await rm(parent, { recursive: true, force: true }).catch(() => undefined);
       }
@@ -718,58 +736,85 @@ describe("private-repo housekeeping", () => {
   });
 
   it("skips eviction while a gc.pid file marks the repo as in use", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-gcpid-"));
-    try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-gcpid-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        const [repoEntry] = await readdir(reposDir);
-        const gitDir = join(reposDir, repoEntry);
-        await backdateRepo(gitDir);
-        await writeFile(join(gitDir, "gc.pid"), "999999\n");
-        await pi.emit("session_shutdown", ctx);
-        // Wait out the full would-be eviction window; the pidfile must have
-        // kept the rename from ever happening.
-        const kept = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        ).then((changed) => !changed);
-        expect(kept).toBe(true);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
-    } finally {
-      await rmRetry(cwd);
-    }
+    await withHermeticStore(async (reposDir) => {
+      const repoEntry = `${"9".repeat(64)}.git`;
+      const gitDir = await idleStore(reposDir, repoEntry, [
+        ["core.worktree", join(dirname(reposDir), "vanished")],
+      ]);
+      const pidFile = join(gitDir, "gc.pid");
+      await writeFile(pidFile, "999999\n");
+      // The new file also touched the directory: only the pidfile may count.
+      const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await utimes(gitDir, stale, stale);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+
+      await utimes(pidFile, stale, stale);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
+    });
+  });
+
+  it("evicts an idle store once maintenance released its lock, not while it is held", async () => {
+    await withHermeticStore(async (reposDir) => {
+      const gitDir = join(reposDir, `${"e".repeat(64)}.git`);
+      await mkdir(join(gitDir, "objects", "info"), { recursive: true });
+      await createGitRunner(reposDir)([
+        "config",
+        "--file",
+        join(gitDir, "config"),
+        "core.worktree",
+        join(dirname(reposDir), "vanished"),
+      ]);
+      const factory = (cwd: string, env?: Record<string, string>) => createGitRunner(cwd, { env });
+      await backdateRepo(gitDir);
+      await withStoreLock(gitDir, () => evictStalePrivateRepos(factory, () => false));
+      expect(await readdir(reposDir)).toEqual([basename(gitDir)]);
+
+      // Not backdated again: a finished maintenance is no store activity.
+      await evictStalePrivateRepos(factory, () => false);
+      expect(await readdir(reposDir)).toEqual([expect.stringMatching(/\.git\.evicted-\d+$/)]);
+    });
+  });
+
+  it("keeps recent trash, and evicts and purges nothing while a store may be in use", async () => {
+    await withHermeticStore(async (reposDir) => {
+      const day = 24 * 60 * 60 * 1000;
+      const abandoned = `${"7".repeat(64)}.git`;
+      const recent = `recent.git.evicted-${Date.now() - 6 * day}`;
+      const aged = `aged.git.evicted-${Date.now() - 8 * day}`;
+      const vanished: Array<[string, string]> = [
+        ["core.worktree", join(dirname(reposDir), "vanished")],
+      ];
+      for (const entry of [abandoned, recent, aged]) await idleStore(reposDir, entry, vanished);
+
+      // A capture or restore in flight: its git may be writing into any store.
+      await evictStalePrivateRepos(
+        (cwd, env) => createGitRunner(cwd, { env }),
+        () => true,
+      );
+      expect((await readdir(reposDir)).sort()).toEqual([abandoned, aged, recent].sort());
+
+      // Trash is the only way back from a wrong eviction for its 7 days.
+      expect(await sweep(reposDir, [abandoned])).toEqual({ [abandoned]: true });
+      const left = await readdir(reposDir);
+      expect(left).toContain(recent);
+      expect(left).not.toContain(aged);
+      expect(await readFile(join(reposDir, recent, "config"), "utf8")).toContain("vanished");
+    });
   });
 
   it("does not treat a statable workspace path as vanished", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "omp-undo-redo-evict-file-"));
-    try {
-      await withHermeticStore(async (reposDir) => {
-        const pi = new FakeExtensionApi();
-        ompUndoRedo(pi as never, {});
-        const ctx = context(cwd, "evict-file-session");
-        await runTurns(pi, ctx, 1, "tracked.txt");
-        await rmRetry(cwd);
-        const [repoEntry] = await readdir(reposDir);
-        await backdateRepo(join(reposDir, repoEntry));
-        // The path exists again — but as a file. stat succeeds, so nothing
-        // may be read as "gone".
-        await writeFile(cwd, "placeholder\n");
-        await pi.emit("session_shutdown", ctx);
-        const kept = await waitFor(
-          async () => (await readdir(reposDir)).join(",") !== repoEntry,
-          30,
-        ).then((changed) => !changed);
-        expect(kept).toBe(true);
-        expect(await readdir(reposDir)).toEqual([repoEntry]);
-      });
-    } finally {
-      await rmRetry(cwd);
-    }
+    await withHermeticStore(async (reposDir) => {
+      const workspace = join(dirname(reposDir), "workspace");
+      const repoEntry = `${"8".repeat(64)}.git`;
+      await idleStore(reposDir, repoEntry, [["core.worktree", workspace]]);
+      // The path exists, but as a file: stat succeeds, so nothing may be read
+      // as "gone".
+      await writeFile(workspace, "placeholder\n");
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: false });
+
+      await rm(workspace);
+      expect(await sweep(reposDir, [repoEntry])).toEqual({ [repoEntry]: true });
+    });
   });
 
   it("expires and prunes aged history in a private repo no session reopens", async () => {
@@ -817,12 +862,14 @@ describe("private-repo housekeeping", () => {
         // Unreferenced and fresh: what an in-flight capture has written.
         const inFlight = await out(["hash-object", "-w", "--stdin"], "SECRET=in-flight\n");
         const exists = async (object: string) => (await git(["cat-file", "-e", object])).code === 0;
-        // A gc killed in pack-refs left this behind: the sweep must clear it
-        // first, or the aged session's ref deletion fails on it.
-        const staleLock = join(repository.gitDir, "packed-refs.lock");
-        await writeFile(staleLock, "");
+        // Killed gits left these behind: the sweep must clear them first, or
+        // the aged session's ref deletion fails on them.
         const lockAge = new Date(Date.now() - 31 * 60 * 1000);
-        await utimes(staleLock, lockAge, lockAge);
+        for (const name of ["packed-refs.lock", `${aged.prefix}c1/before.lock`]) {
+          const staleLock = join(repository.gitDir, name);
+          await writeFile(staleLock, "");
+          await utimes(staleLock, lockAge, lockAge);
+        }
 
         const pi = new FakeExtensionApi();
         ompUndoRedo(pi as never, {});
@@ -1062,7 +1109,7 @@ describe("private-repo housekeeping", () => {
   }, 60000);
 });
 
-describe("stale packed-refs.lock", () => {
+describe("stale git locks", () => {
   /** A bare store holding `count` refs; `packed` of them packed, the rest loose. */
   async function seedRefs(count: number, packed = 0) {
     const gitDir = await mkdtemp(join(tmpdir(), "omp-undo-redo-packed-lock-"));
@@ -1109,11 +1156,11 @@ describe("stale packed-refs.lock", () => {
       expect(await deleteRefsBatched(git, refs)).toBe("failed");
       expect(counter.spawns).toBe(1);
       // A lock as young as a live pack-refs' is kept.
-      await removeStalePackedRefsLock(gitDir);
+      await removeStaleGitLocks(gitDir);
       await expect(stat(lock)).resolves.toBeDefined();
       const old = new Date(Date.now() - 31 * 60 * 1000);
       await utimes(lock, old, old);
-      await removeStalePackedRefsLock(gitDir);
+      await removeStaleGitLocks(gitDir);
       await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
       expect(await deleteRefsBatched(git, refs)).toBe("ok");
       expect(await remaining()).toEqual([]);
@@ -1121,6 +1168,36 @@ describe("stale packed-refs.lock", () => {
       await rmRetry(gitDir);
     }
   }, 30000);
+
+  it.each([
+    ["packed-refs.new", ["update-ref", "-d", "refs/omp-undo-redo/r0"]],
+    ["refs/omp-undo-redo/r0.lock", ["update-ref", "-d", "refs/omp-undo-redo/r0"]],
+    ["gc.pid.lock", ["gc", "-q"]],
+    ["objects/info/commit-graph.lock", ["gc", "-q"]],
+  ])(
+    "clears a leftover %s once it is old, which unblocks git %j",
+    async (name, blocked) => {
+      const { gitDir, git, remaining } = await seedRefs(1, 1);
+      try {
+        const lock = join(gitDir, name);
+        await writeFile(lock, "");
+        expect((await git(blocked)).code).not.toBe(0);
+        // As young as a live git's: kept.
+        await removeStaleGitLocks(gitDir);
+        await expect(stat(lock)).resolves.toBeDefined();
+        const old = new Date(Date.now() - 31 * 60 * 1000);
+        await utimes(lock, old, old);
+        await removeStaleGitLocks(gitDir);
+        await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+        // Only the lock went, not the ref.
+        expect(await remaining()).toEqual(["refs/omp-undo-redo/r0"]);
+        expect((await git(blocked)).code).toBe(0);
+      } finally {
+        await rmRetry(gitDir);
+      }
+    },
+    30000,
+  );
 
   it("still halves around a single ref's own lock", async () => {
     // `<ref>.lock'` also ends in `.lock'`: it must not skip the halving that

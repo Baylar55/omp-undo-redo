@@ -13,8 +13,6 @@ export async function pruneExpiredTombstones(
   getActive: () => ReadonlySet<string>,
   isLive: (sessionHash: string) => Promise<boolean>,
 ): Promise<void> {
-  // Retention off: a cutoff of "now" would prune every eligible tombstone.
-  if (retentionDays <= 0) return;
   const tombstoneCutoff = Date.now() - retentionDays * 2 * 24 * 60 * 60 * 1000;
   let files: string[];
   try {
@@ -47,30 +45,20 @@ export async function pruneExpiredTombstones(
   }
 }
 
-export async function readTombstone(
+export async function hasTombstone(
   tombstoneFilePath: string,
   sessionHash: string,
-): Promise<ExpirationTombstone | null> {
+): Promise<boolean> {
   try {
     const content = await readFile(tombstoneFilePath, "utf8");
-    const parsed = JSON.parse(content) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    const candidate = parsed as Record<string, unknown>;
-    if (
-      candidate.expired === true &&
-      candidate.sessionHash === sessionHash &&
-      typeof candidate.expiredAt === "string" &&
-      candidate.reason === "age"
-    ) {
-      return {
-        expired: true,
-        sessionHash,
-        expiredAt: candidate.expiredAt,
-        reason: "age",
-      };
-    }
-    return null;
+    const parsed = JSON.parse(content) as Partial<ExpirationTombstone> | null;
+    return (
+      parsed?.expired === true &&
+      parsed.sessionHash === sessionHash &&
+      typeof parsed.expiredAt === "string" &&
+      parsed.reason === "age"
+    );
   } catch {
-    return null;
+    return false;
   }
 }

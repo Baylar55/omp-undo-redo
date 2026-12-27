@@ -20,3 +20,22 @@ export function debugLog(entry: Record<string, unknown>): void {
     // Diagnostics only.
   }
 }
+
+/** Logs `error`, stack included, where the user is told only what it led to.
+ *  `event` is kebab-case. `details`: what it happened to, as paths and names,
+ *  never file contents. */
+export function logFailure(event: string, error: unknown, details?: Record<string, unknown>): void {
+  debugLog({
+    event,
+    ...details,
+    error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+  });
+}
+
+/** For background work nobody awaits: its error goes to stderr and the debug
+ *  log instead of escaping as an unhandled rejection. */
+export function reportFailure(event: string, error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.error(`[omp-undo-redo] ${event}`, error);
+  logFailure(event, error);
+}

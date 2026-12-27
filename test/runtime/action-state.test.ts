@@ -15,7 +15,6 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import "../../src/infra/compat.js";
 import { RuntimeActionStateStore } from "../../src/runtime/action-state.js";
 import { reapStaleRuntimes } from "../../src/runtime/reaper.js";
 import type { NavigationState } from "../../src/types.js";
@@ -33,7 +32,11 @@ const statGate = vi.hoisted(() => ({ fail: new Set<string>() }));
 /** `writeFile` of a runtime marker rejects while set, as a full disk would. */
 const markerGate = vi.hoisted(() => ({ fail: false }));
 const debugLog = vi.hoisted(() => vi.fn());
-vi.mock("../../src/infra/debug-log.js", () => ({ debugLog }));
+vi.mock("../../src/infra/debug-log.js", () => ({
+  debugLog,
+  logFailure: (event: string, error: unknown, details?: Record<string, unknown>) =>
+    debugLog({ event, ...details, error }),
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof Fs>();
   return {
@@ -298,6 +301,42 @@ describe("runtime action-state store", () => {
 
     expect(await readFile(join(root, "109", "precious.txt"), "utf8")).toBe("keep me");
     expect(await readdir(join(root, "109"))).toEqual(["precious.txt"]);
+  });
+
+  it.each([
+    ["another host's", { hostname: "other-host" }],
+    ["another program's", { protocol: "someone-else/runtime" }],
+  ])("never replaces %s directory, however old, and publishes nothing", async (_, marked) => {
+    // On a shared root the same pid can be alive on that host.
+    const root = await makeRoot();
+    const directory = join(root, "133");
+    const ancient = new Date(Date.now() - 48 * 60 * 60 * 1_000);
+    const marker = JSON.stringify({
+      schemaVersion: 1,
+      protocol: "omp-undo-redo/runtime",
+      runtimeId: "theirs",
+      pid: 133,
+      hostname: hostname(),
+      runtimeScope: scope,
+      startedAt: ancient.toISOString(),
+      ...marked,
+    });
+    await mkdir(join(directory, "sessions"), { recursive: true });
+    await writeFile(join(directory, "runtime.json"), marker);
+    await writeFile(join(directory, "sessions", "theirs.json"), "{}");
+    await utimes(directory, ancient, ancient);
+
+    const store = new RuntimeActionStateStore({
+      rootDirectory: root,
+      pid: 133,
+      resolveRuntimeScope,
+    });
+    await store.publishNavigation("session", state(0), "turn");
+    await store.shutdown();
+
+    expect(await readdir(root)).toEqual(["133"]);
+    expect(await readFile(join(directory, "runtime.json"), "utf8")).toBe(marker);
+    expect(await readdir(join(directory, "sessions"))).toEqual(["theirs.json"]);
   });
 
   it("replaces another runtime scope's directory only once it is ancient", async () => {

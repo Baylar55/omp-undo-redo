@@ -41,9 +41,10 @@ export type NavigationResult =
   /** `restoredFiles` (worktree root relative): every path the restore wrote,
    *  created or deleted, whoever last edited it. */
   | { status: "moved"; files: "restored"; restoredFiles: string[] }
-  /** Restored everything the snapshot holds; `nestedRepositories` and
-   *  `unreadableFiles` (worktree root relative; a folder git could not open
-   *  ends in "/") are outside it and were not restored. */
+  /** Restored everything the snapshot holds; `nestedRepositories` (with the
+   *  files the turn moved out of one) and `unreadableFiles` (worktree root
+   *  relative; a folder git could not open ends in "/") are outside it and
+   *  were not restored. */
   | {
       status: "moved";
       files: "partial";
@@ -71,8 +72,15 @@ export type NavigationResult =
   | ({ status: "rollback_failed" } & ManualRestore);
 
 /** The snapshots to restore files from by hand: undo history still points
- *  at `sourceHash`, `targetHash` is the command's result. */
-export type ManualRestore = { storeDir: string; sourceHash: string; targetHash: string };
+ *  at `sourceHash`, `targetHash` is the command's result. `savedEdits`: a
+ *  folder with copies, as they were before the command, of the files the user
+ *  had edited since the snapshot; restoring by hand overwrites those edits. */
+export type ManualRestore = {
+  storeDir: string;
+  sourceHash: string;
+  targetHash: string;
+  savedEdits?: string;
+};
 
 export type ActionId = "undo" | "redo";
 
@@ -110,7 +118,7 @@ export interface GitRunOptions {
   onStdout?: (chunk: string) => void;
 }
 
-export type GitRunError = "unavailable" | "timeout";
+type GitRunError = "unavailable" | "timeout" | "killed";
 
 export type OwnershipMode = "v2" | "legacy";
 
@@ -160,6 +168,9 @@ export interface SnapshotIndexLease {
    *  the whole index. */
   prunedTree?: string;
   prunedRules?: string;
+  /** The user's sparse checkout patterns when this index was seeded, undefined
+   *  without one: its entries absent from disk are marked for these patterns. */
+  sparsePatterns?: string;
 }
 
 export interface GitCheckpoint {
@@ -192,12 +203,24 @@ export interface NavigationState {
  *  between leaves a record the next load settles. Names the checkpoint by
  *  its refs and hashes. */
 export interface RestoreIntent {
-  direction: "undo" | "redo";
+  direction: ActionId;
   beforeRef: string;
   beforeHash: string;
   afterRef: string;
   afterHash: string;
 }
+
+/** What stays the same when a file is moved within its file system. */
+export interface FileIdentity {
+  /** Device and inode number. */
+  id: string;
+  birthtimeNs: bigint;
+  mtimeNs: bigint;
+}
+
+/** By `id`: the files inside nested repositories, `path` relative to the
+ *  worktree root. */
+export type NestedFiles = ReadonlyMap<string, FileIdentity & { path: string }>;
 
 export interface PendingGitCheckpoint {
   kind: "git";
@@ -206,6 +229,9 @@ export interface PendingGitCheckpoint {
   beforeRef: string;
   checkpointId: string;
   snapshotIndexLease?: SnapshotIndexLease;
+  /** As the turn started, so its after-snapshot can tell which files the turn
+   *  moved out of a nested repository. */
+  nestedFiles?: NestedFiles;
   parentLeafId: string | null;
 }
 
@@ -225,7 +251,9 @@ export interface ExpirationTombstone {
 export type HistoryLoadResult =
   | { status: "loaded"; state: NavigationState }
   | { status: "expired" }
-  | { status: "unavailable"; reason?: "missing" | "unusable" };
+  /** `other_worktree`: all of the session's stored turns were made in other
+   *  linked worktrees, and stay stored for those. */
+  | { status: "unavailable"; reason: "missing" | "unusable" | "other_worktree" };
 
 export type PendingTurnCheckpoint = PendingGitCheckpoint | PendingSessionCheckpoint;
 

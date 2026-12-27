@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitRunner } from "../../src/infra/git-runner.js";
 import { finishAfterTurn, prepareBeforeTurn } from "../../src/snapshot/capture.js";
-import { defaultPool } from "../../src/snapshot/index-leases.js";
 import { applyCheckpoint } from "../../src/snapshot/restore.js";
 import { createSnapshotCommit } from "../../src/snapshot/tree.js";
 import { ownedPathsInWorktree, snapshotRunnerEnv } from "../../src/store/git-store.js";
-import { git, gitRepository, rmRetry } from "../helpers/index.js";
+import type { GitCheckpoint } from "../../src/types.js";
+import { defaultPool, git, gitRepository, rmRetry } from "../helpers/index.js";
 
 // A home directory that is a Git repository puts the store root inside the
 // worktree. The glob characters check the pathspecs are literal.
@@ -84,23 +84,23 @@ describe("store inside the worktree", () => {
         await storeInsideRepository(layout);
       expect(ownedPaths).toEqual(expected);
       // Three turns: the first seeds a fresh index, later ones reuse its lease.
-      let last;
+      let last!: GitCheckpoint;
       for (let turn = 0; turn < 3; turn++) {
-        const before = await prepareBeforeTurn(snap, "store", defaultPool, undefined, repository);
+        const before = await prepareBeforeTurn(snap, repository, "store", defaultPool);
         if (before.status !== "git") throw new Error(before.reason);
         await writeFile(join(cwd, "a.txt"), `turn ${turn}\n`);
         const after = await finishAfterTurn(snap, before.checkpoint, null, null, defaultPool);
         if (after.status !== "git") throw new Error(after.reason);
         last = after.checkpoint;
         expect(await ownedEntries(last.beforeHash)).toBe(0);
-        expect(await ownedEntries(last.afterHash!)).toBe(0);
+        expect(await ownedEntries(last.afterHash)).toBe(0);
       }
       expect(
-        await applyCheckpoint(snap, last!.afterHash!, last!.beforeHash, false, ownedPaths),
+        await applyCheckpoint(snap, last.afterHash, last.beforeHash, false, ownedPaths),
       ).toEqual(applied(["a.txt"]));
-      expect(await exists(last!.beforeHash)).toBe(true);
+      expect(await exists(last.beforeHash)).toBe(true);
       expect(
-        await applyCheckpoint(snap, last!.beforeHash, last!.afterHash!, false, ownedPaths),
+        await applyCheckpoint(snap, last.beforeHash, last.afterHash, false, ownedPaths),
       ).toEqual(applied(["a.txt"]));
     },
     60_000,

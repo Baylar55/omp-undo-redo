@@ -1,6 +1,6 @@
+import { logFailure } from "../infra/debug-log.js";
 import { createGitRunner } from "../infra/git-runner.js";
 import { ensurePrivateGitRepository, refusedPrivateWorkspace } from "./private-store.js";
-import { migrateLegacySnapshots } from "./maintenance/legacy.js";
 import type {
   CwdGitRunnerFactory,
   DiscoveredRepository,
@@ -11,7 +11,7 @@ import { canonicalCwd, storeRootDirectory } from "../infra/paths.js";
 import { ensureGitSnapshotStore, snapshotRunnerEnv } from "./git-store.js";
 import { resolveRepository } from "./discovery.js";
 
-export type SessionOnlyReason =
+type SessionOnlyReason =
   | "git_unavailable"
   | "repository_unresolvable"
   | "private_repository_unavailable"
@@ -26,90 +26,78 @@ export function defaultGitRunnerFactory(cwd: string, env?: Record<string, string
   return createGitRunner(cwd, { env });
 }
 
-/** Per-controller snapshot-store state: a ready entry carries the repository
- *  and the store-bound runner, with `ready` resolving true once init
- *  completes; a `failure` entry records a failed Private-Git init so session
- *  fallback is reused without retrying. Keyed by canonical cwd (private) or
- *  worktree (git mode). */
-type ActivePrivateRepoEntry = {
+/** One workspace's snapshot store: `ready` resolves true once setup filled in
+ *  the repository and its store-bound runner, false when setup failed; such an
+ *  entry is dropped, so the next resolution tries again. Keyed by canonical
+ *  cwd (private) or worktree (git mode). */
+export type PrivateRepoEntry = {
   repository?: GitRepository;
   git?: GitRunner;
   ready: Promise<boolean>;
 };
 
-export type PrivateRepoEntry = ActivePrivateRepoEntry;
+type OpenedStore = { repository: GitRepository; git: GitRunner };
 
-function startPrivateRepo(
-  canonical: string,
-  gitRunnerFactory: CwdGitRunnerFactory,
-): ActivePrivateRepoEntry {
-  const storeRoot = storeRootDirectory();
-  const entry: ActivePrivateRepoEntry = {
-    repository: undefined,
-    git: undefined,
-    ready: Promise.resolve(false),
-  };
+/** The entry of a store that `open` sets up; `open` gives null when it cannot. */
+function startStore(open: () => Promise<OpenedStore | null>): PrivateRepoEntry {
+  const entry: PrivateRepoEntry = { ready: Promise.resolve(false) };
   entry.ready = (async (): Promise<boolean> => {
     try {
-      const repository = await ensurePrivateGitRepository(gitRunnerFactory, canonical, storeRoot);
-      if (!repository) return false;
-      entry.repository = repository;
-      entry.git = gitRunnerFactory(canonical, { GIT_DIR: repository.gitDir });
+      const opened = await open();
+      if (!opened) return false;
+      entry.repository = opened.repository;
+      entry.git = opened.git;
       return true;
-    } catch {
+    } catch (error) {
+      logFailure("store-setup-failed", error);
       return false;
     }
   })();
   return entry;
 }
 
-async function resolvePrivateGit(
-  cwd: string,
+/** The backend of `entry`, cached under `key`; null when its setup failed.
+ *  Then it is dropped, so the next resolution tries again (a launch racing this
+ *  one for the store, or a store directory fixed meanwhile). */
+async function storeBackend(
   privateRepositories: Map<string, PrivateRepoEntry>,
-  gitRunnerFactory: CwdGitRunnerFactory,
-): Promise<{ repository: GitRepository; git: GitRunner } | null> {
-  const canonical = canonicalCwd(cwd);
-  let entry = privateRepositories.get(canonical);
-  if (!entry) {
-    entry = startPrivateRepo(canonical, gitRunnerFactory);
-    privateRepositories.set(canonical, entry);
-  }
+  key: string,
+  entry: PrivateRepoEntry,
+): Promise<FileBackend | null> {
   if ((await entry.ready) && entry.repository && entry.git) {
-    return { repository: entry.repository, git: entry.git };
+    return { kind: "git", repository: entry.repository, git: entry.git };
   }
-  // Not cached: the next resolution tries again (a launch racing this one
-  // for the store, or a store directory fixed meanwhile).
-  if (privateRepositories.get(canonical) === entry) privateRepositories.delete(canonical);
+  if (privateRepositories.get(key) === entry) privateRepositories.delete(key);
   return null;
 }
 
-/** Git mode: binds the worktree to its snapshot store, moving any snapshots an
- *  earlier version left in the user's `.git` into it first. */
-function startGitStore(
+async function openPrivateStore(
+  canonical: string,
+  gitRunnerFactory: CwdGitRunnerFactory,
+): Promise<OpenedStore | null> {
+  const repository = await ensurePrivateGitRepository(
+    gitRunnerFactory,
+    canonical,
+    storeRootDirectory(),
+  );
+  return (
+    repository && { repository, git: gitRunnerFactory(canonical, { GIT_DIR: repository.gitDir }) }
+  );
+}
+
+/** Git mode: binds the worktree to its snapshot store. */
+async function openGitStore(
   found: DiscoveredRepository,
   gitRunnerFactory: CwdGitRunnerFactory,
-): ActivePrivateRepoEntry {
-  const entry: ActivePrivateRepoEntry = { ready: Promise.resolve(false) };
-  entry.ready = (async (): Promise<boolean> => {
-    try {
-      const storeDir = await ensureGitSnapshotStore(gitRunnerFactory, found, storeRootDirectory());
-      if (!storeDir) return false;
-      const repository: GitRepository = { ...found, storeDir };
-      await migrateLegacySnapshots(gitRunnerFactory(found.worktree), repository).catch(
-        () => undefined,
-      );
-      entry.repository = repository;
-      // Rooted at the worktree, not at `cwd`: `git apply` silently ignores
-      // patched paths outside its working directory, so a session started in
-      // a subdirectory would restore only that subtree and still report
-      // success. (`diff.relative=true` truncates the patch the same way.)
-      entry.git = gitRunnerFactory(found.worktree, snapshotRunnerEnv(repository));
-      return true;
-    } catch {
-      return false;
-    }
-  })();
-  return entry;
+): Promise<OpenedStore | null> {
+  const storeDir = await ensureGitSnapshotStore(gitRunnerFactory, found, storeRootDirectory());
+  if (!storeDir) return null;
+  const repository: GitRepository = { ...found, storeDir };
+  // Rooted at the worktree, not at `cwd`: `git apply` silently ignores
+  // patched paths outside its working directory, so a session started in
+  // a subdirectory would restore only that subtree and still report
+  // success. (`diff.relative=true` truncates the patch the same way.)
+  return { repository, git: gitRunnerFactory(found.worktree, snapshotRunnerEnv(repository)) };
 }
 
 export async function resolveBackend(
@@ -127,22 +115,21 @@ export async function resolveBackend(
     // runner and run git operations in the wrong directory.
     let entry = privateRepositories.get(found.worktree);
     if (!entry || !(await entry.ready) || entry.repository?.gitDir !== found.gitDir) {
-      entry = startGitStore(found, gitRunnerFactory);
+      entry = startStore(() => openGitStore(found, gitRunnerFactory));
       privateRepositories.set(found.worktree, entry);
     }
-    if ((await entry.ready) && entry.repository && entry.git) {
-      return { kind: "git", repository: entry.repository, git: entry.git };
-    }
-    if (privateRepositories.get(found.worktree) === entry)
-      privateRepositories.delete(found.worktree);
-    return { kind: "session", reason: "store_unavailable" };
+    const backend = await storeBackend(privateRepositories, found.worktree, entry);
+    return backend ?? { kind: "session", reason: "store_unavailable" };
   }
   if (resolved.reason !== "not_repository") return { kind: "session", reason: resolved.reason };
   // Checked before any store exists: a refused workspace never gets one.
-  if (refusedPrivateWorkspace(canonicalCwd(cwd)))
-    return { kind: "session", reason: "unsafe_workspace" };
-  const priv = await resolvePrivateGit(cwd, privateRepositories, gitRunnerFactory);
-  return priv
-    ? { kind: "git", repository: priv.repository, git: priv.git }
-    : { kind: "session", reason: "private_repository_unavailable" };
+  const canonical = canonicalCwd(cwd);
+  if (refusedPrivateWorkspace(canonical)) return { kind: "session", reason: "unsafe_workspace" };
+  let entry = privateRepositories.get(canonical);
+  if (!entry) {
+    entry = startStore(() => openPrivateStore(canonical, gitRunnerFactory));
+    privateRepositories.set(canonical, entry);
+  }
+  const backend = await storeBackend(privateRepositories, canonical, entry);
+  return backend ?? { kind: "session", reason: "private_repository_unavailable" };
 }

@@ -4,13 +4,13 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Dirent } from "node:fs";
 import { renameWithRetry } from "../infra/fs.js";
-import { debugLog } from "../infra/debug-log.js";
+import { logFailure } from "../infra/debug-log.js";
 
 export const RUNTIME_SCHEMA = 1;
 
 export const RUNTIME_PROTOCOL = "omp-undo-redo/runtime";
 
-export const STALE_RUNTIME_MS = 24 * 60 * 60 * 1_000;
+const STALE_RUNTIME_MS = 24 * 60 * 60 * 1_000;
 
 /** A runtime directory is reapable only when both its marker timestamp and its
  *  own mtime are older than the stale window. An unreadable mtime counts as
@@ -127,7 +127,7 @@ export async function reapStaleRuntimes(
       const claimed = await readFile(join(aside, "runtime.json"), "utf8").catch(() => null);
       if (claimed !== markerText) {
         await renameWithRetry(aside, dir).catch((error: unknown) =>
-          debugLog({ event: "runtime-dir-restore-failed", dir, aside, error: String(error) }),
+          logFailure("runtime-dir-restore-failed", error, { dir, aside }),
         );
         continue;
       }

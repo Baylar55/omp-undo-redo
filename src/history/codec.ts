@@ -11,11 +11,6 @@ import { historyRefPrefix } from "../store/refs.js";
 
 export const HISTORY_SCHEMA_CURRENT = 3;
 
-const ACCEPTED_SCHEMAS = new Set([1, 2, 3]);
-
-/** Schemas before this stored a full `repository` in every git checkpoint. */
-const FIRST_SCHEMA_WITHOUT_CHECKPOINT_REPOSITORY = 3;
-
 /** `load()` rejects larger files, so `save()` must never write one. */
 export const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
 
@@ -23,12 +18,17 @@ export const GIT_OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
 export const HASH = /^[0-9a-f]{64}$/;
 
+/** What follows the session's history ref prefix: one checkpoint id (16 hex
+ *  today, a UUID from older versions). Hand-edited names must never carry a
+ *  space or newline into an `update-ref --stdin` batch. */
+const HISTORY_REF_TAIL = /^[0-9a-z-]+\/before$/;
+
 /** A git checkpoint as stored: the repository is the live one, never persisted per row. */
 export type StoredGitCheckpoint = Omit<GitCheckpoint, "repository">;
 
 /** A session row as stored: a newer version may have written a reason this
  *  version does not know, so it is any string until `load()` maps it. */
-export type StoredSessionCheckpoint = Omit<SessionOnlyCheckpoint, "reason"> & { reason: string };
+type StoredSessionCheckpoint = Omit<SessionOnlyCheckpoint, "reason"> & { reason: string };
 
 export type StoredCheckpoint = StoredSessionCheckpoint | StoredGitCheckpoint;
 
@@ -36,16 +36,21 @@ export function isUnavailableReason(reason: string): reason is FileCheckpointUna
   return (UNAVAILABLE_REASONS as readonly string[]).includes(reason);
 }
 
-/** A git row as read from disk: schema 1 and 2 rows still carry their own repository. */
-export type ReadGitCheckpoint = StoredGitCheckpoint & { repository?: GitRepository };
-
-export type StoredHistory = {
-  schemaVersion: number;
-  sessionHash: string;
+/** The turns a session made in one worktree. */
+type WorktreeHistory = {
   repository: GitRepository;
   checkpoints: StoredCheckpoint[];
   currentIndex: number;
+};
+
+export type StoredHistory = WorktreeHistory & {
+  schemaVersion: number;
+  sessionHash: string;
   lastAccessedAt?: string;
+  /** The session's turns in other linked worktrees, which share the store and
+   *  so this file, the last used first; absent without any. Versions up to
+   *  1.8.1 ignore the field and drop it on their next save. */
+  otherWorktrees?: WorktreeHistory[];
 };
 
 export function unavailableCheckpoint(checkpoint: StoredCheckpoint): SessionOnlyCheckpoint {
@@ -70,7 +75,8 @@ export function storedGitCheckpoint(checkpoint: StoredGitCheckpoint): StoredGitC
 }
 
 /** Builds the document `load()` will accept. Over MAX_HISTORY_BYTES it drops
- *  the checkpoints older than the current one first, then the newest redo
+ *  the turns of other worktrees first, the longest unused before the rest, then
+ *  the checkpoints older than the current one, then the newest redo
  *  entries, and never the checkpoint at `currentIndex`, which the shifted
  *  index keeps naming. At least one checkpoint always stays, so a single row
  *  larger than the cap (megabyte-sized leaf ids) is still written and `load()`
@@ -83,6 +89,10 @@ export function boundedHistory(stored: StoredHistory): StoredHistory {
     bytes({ ...stored, checkpoints: [] }) +
     sizes.reduce((sum, size) => sum + size, 0) +
     Math.max(sizes.length - 1, 0);
+  if (total > MAX_HISTORY_BYTES && stored.otherWorktrees) {
+    const kept = stored.otherWorktrees.slice(0, -1);
+    return boundedHistory({ ...stored, otherWorktrees: kept.length > 0 ? kept : undefined });
+  }
   let start = 0;
   let end = sizes.length;
   while (total > MAX_HISTORY_BYTES && end - start > 1) {
@@ -135,23 +145,18 @@ function isSessionCheckpoint(value: unknown): value is StoredSessionCheckpoint {
   );
 }
 
-function isGitCheckpoint(
-  value: unknown,
-  refPrefix: string,
-  legacy: boolean,
-): value is ReadGitCheckpoint {
+function isGitCheckpoint(value: unknown, refPrefix: string): value is StoredGitCheckpoint {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
   return (
     candidate.kind === "git" &&
-    (!legacy || isRepository(candidate.repository)) &&
     typeof candidate.beforeHash === "string" &&
     GIT_OBJECT_ID.test(candidate.beforeHash) &&
     typeof candidate.afterHash === "string" &&
     GIT_OBJECT_ID.test(candidate.afterHash) &&
     typeof candidate.beforeRef === "string" &&
     candidate.beforeRef.startsWith(refPrefix) &&
-    candidate.beforeRef.endsWith("/before") &&
+    HISTORY_REF_TAIL.test(candidate.beforeRef.slice(refPrefix.length)) &&
     typeof candidate.afterRef === "string" &&
     candidate.afterRef === candidate.beforeRef.replace(/\/before$/, "/after") &&
     isNullableString(candidate.parentLeafId) &&
@@ -167,54 +172,66 @@ export function sameRepository(left: GitRepository, right: GitRepository): boole
   );
 }
 
+function parseWorktreeHistory(value: unknown, refPrefix: string): WorktreeHistory | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Record<string, unknown>;
+  if (
+    !isRepository(candidate.repository) ||
+    !Array.isArray(candidate.checkpoints) ||
+    !Number.isInteger(candidate.currentIndex)
+  )
+    return null;
+  if (
+    !candidate.checkpoints.every(
+      (checkpoint) => isSessionCheckpoint(checkpoint) || isGitCheckpoint(checkpoint, refPrefix),
+    )
+  )
+    return null;
+  const checkpoints = (candidate.checkpoints as StoredCheckpoint[]).map(
+    (checkpoint): StoredCheckpoint =>
+      checkpoint.kind === "session" ? checkpoint : storedGitCheckpoint(checkpoint),
+  );
+  const currentIndex = candidate.currentIndex as number;
+  if (currentIndex < -1 || currentIndex >= checkpoints.length) return null;
+  return { repository: candidate.repository, checkpoints, currentIndex };
+}
+
+/** The stored history as seen from `repository`: with no checkpoints when the
+ *  session has only been used in other worktrees of it (`otherWorktrees`).
+ *  Those lose their redo, as on any move to another folder. */
 export function parseHistory(
   value: unknown,
   sessionId: string,
   repository: GitRepository,
 ): StoredHistory | null {
-  if (!value || typeof value !== "object") return null;
-  const candidate = value as Record<string, unknown>;
   const sessionHash = checkpointNamespace(sessionId);
   const refPrefix = historyRefPrefix(sessionHash);
-  if (
-    typeof candidate.schemaVersion !== "number" ||
-    !ACCEPTED_SCHEMAS.has(candidate.schemaVersion) ||
-    candidate.sessionHash !== sessionHash ||
-    !isRepository(candidate.repository) ||
-    !sameRepository(candidate.repository, repository) ||
-    !Array.isArray(candidate.checkpoints) ||
-    !Number.isInteger(candidate.currentIndex)
-  )
+  const latest = parseWorktreeHistory(value, refPrefix);
+  if (!latest || latest.repository.commonDir !== repository.commonDir) return null;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.schemaVersion !== HISTORY_SCHEMA_CURRENT || candidate.sessionHash !== sessionHash)
     return null;
-  const legacy = candidate.schemaVersion < FIRST_SCHEMA_WITHOUT_CHECKPOINT_REPOSITORY;
-  if (
-    !candidate.checkpoints.every(
-      (checkpoint) =>
-        isSessionCheckpoint(checkpoint) || isGitCheckpoint(checkpoint, refPrefix, legacy),
-    )
-  )
-    return null;
-  // Legacy rows carried their own repository; one that is not the live
-  // repository can never be restored from this store.
-  const checkpoints = (
-    candidate.checkpoints as (StoredSessionCheckpoint | ReadGitCheckpoint)[]
-  ).map((checkpoint): StoredCheckpoint => {
-    if (checkpoint.kind === "session") return checkpoint;
-    const stored = storedGitCheckpoint(checkpoint);
-    return legacy && !(checkpoint.repository && sameRepository(checkpoint.repository, repository))
-      ? unavailableCheckpoint(stored)
-      : stored;
-  });
-  const currentIndex = candidate.currentIndex as number;
-  if (currentIndex < -1 || currentIndex >= checkpoints.length) return null;
+  const others = Array.isArray(candidate.otherWorktrees) ? candidate.otherWorktrees : [];
+  const worktrees = [
+    latest,
+    ...others.flatMap((entry) => parseWorktreeHistory(entry, refPrefix) ?? []),
+  ];
+  const own = worktrees.find((entry) => sameRepository(entry.repository, repository));
+  const otherWorktrees = worktrees
+    .filter((entry) => entry !== own && entry.currentIndex >= 0)
+    .map((entry) => ({
+      ...entry,
+      checkpoints: entry.checkpoints.slice(0, entry.currentIndex + 1),
+    }));
   const lastAccessedAt =
     typeof candidate.lastAccessedAt === "string" ? candidate.lastAccessedAt : undefined;
   return {
-    schemaVersion: candidate.schemaVersion,
+    schemaVersion: HISTORY_SCHEMA_CURRENT,
     sessionHash,
     repository,
-    checkpoints,
-    currentIndex,
+    checkpoints: own?.checkpoints ?? [],
+    currentIndex: own?.currentIndex ?? -1,
     lastAccessedAt,
+    ...(otherWorktrees.length > 0 && { otherWorktrees }),
   };
 }

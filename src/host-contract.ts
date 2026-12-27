@@ -33,7 +33,7 @@ export type CommandHost = { waitForIdle(): Promise<void>; isIdle(): boolean };
 // ponytail: any string `reason` counts, not Pi's current five: a new Pi reason
 // must not silently bring back finalizing at `agent_end`. Bet: OMP's
 // `session_start` never gains a `reason`; if it does, OMP turns stay open until
-// the next prompt or command (undo still correct) and one held at quit is lost.
+// the next prompt, command or quit (undo still correct).
 export function isPiSessionStart(event: unknown): boolean {
   return typeof event === "object" && event !== null && "reason" in event
     ? typeof event.reason === "string"
@@ -72,8 +72,8 @@ export const DEFAULT_FINALIZE_DEADLINE_MS = 25_000;
 export const SHUTDOWN_BUDGET_MS = 1_500;
 
 /** How long shutdown waits for in-flight captures and finalizes, within
- *  SHUTDOWN_BUDGET_MS: the checkpoint releases before this wait and the
- *  owner-lease check after it need the rest. */
+ *  SHUTDOWN_BUDGET_MS: the checkpoint releases and the owner-lease check after
+ *  it need the rest. A turn recorded by then keeps its file undo. */
 export const SHUTDOWN_TURN_DRAIN_MS = 1_000;
 
 /** `customType` of the entry a host appends when a session exits; the
