@@ -58,7 +58,8 @@ function beginCapture(
       // `before_agent_start` events without one in between): this is then the
       // only place left that can release it.
       if (services.flags.closing || state.capture !== turn || !turn.settle(checkpoint)) {
-        await releasePending(services, checkpoint);
+        // A newer turn of the session snapshots over its index.
+        await releasePending(services, checkpoint, state.turn !== undefined);
       } else if (checkpoint.kind === "git") {
         const { repository } = checkpoint;
         const capturesInFlight = [...services.sessions.values()].filter(
@@ -97,27 +98,26 @@ export async function beforeAgentStart(
   if (services.flags.run === "open" && state.turn?.open) return;
   services.flags.toolBeforeTurn = false;
   const turnStartLeaf = typed.sessionManager.getLeafId();
-  // Started again with no run in between (an `agent_end` would have claimed
-  // it): OMP repeats this event for one prompt when its base system prompt
-  // changed meanwhile, and an aborted prompt can be sent again. The same turn,
-  // so its running snapshot is still the baseline and tool calls wait on it.
-  // Not a finished one: the user may have edited files since, and undo would
-  // revert those edits as the turn's.
-  const last = state.turn;
-  if (last?.phase === "capturing" && last.startLeaf === turnStartLeaf) {
-    await timedOutAfter(last.captured, services.captureDeadlineMs);
-    return;
-  }
   const abandoned = dropTurn(state);
   // Before any await: the host stops waiting for this handler after 30 s and
   // runs the turn, whose tool calls and `agent_end` must find it.
   const turn = new Turn(turnStartLeaf);
   state.turn = turn;
   services.turnSequence += 1;
-  // Bound concurrent captures: a turn that starts while an earlier turn's
-  // capture is still in flight gets no capture of its own instead of stacking
-  // overlapping `git add` runs over the same workspace.
-  if (state.capture !== undefined) turn.settle(turn.boundaryOnly());
+  // Started again with no run in between (an `agent_end` would have claimed
+  // it): OMP repeats this event for one prompt when its base system prompt
+  // changed meanwhile, and an aborted prompt can be sent again. The user may
+  // have edited files since the earlier snapshot read them, and undo would
+  // revert those edits as the turn's: a fresh one follows it.
+  const inFlight = state.capture;
+  const replaced =
+    inFlight?.phase === "closed" && inFlight.startLeaf === turnStartLeaf
+      ? inFlight.captured
+      : undefined;
+  // Bound concurrent captures: any other turn that starts while an earlier
+  // turn's capture is still in flight gets no capture of its own instead of
+  // stacking overlapping `git add` runs over the same workspace.
+  if (inFlight && !replaced) turn.settle(turn.boundaryOnly());
   // Its index is kept, so the snapshot below does not re-hash the workspace.
   if (abandoned) await releasePending(services, abandoned, true);
   if (turn.phase !== "opening") return;
@@ -135,6 +135,9 @@ export async function beforeAgentStart(
     notifySessionOnly(services, typed, sessionId, backend.reason);
   }
   beginCapture(services, state, turn, async () => {
+    await replaced;
+    // Started again once more meanwhile: only the last one needs a snapshot.
+    if (turn.phase === "closed") return turn.boundaryOnly();
     // Half-restored files are no baseline. Waited for here as well as in the
     // registry: that wait is bounded, and a run with no prompt never had it.
     // shortcut: a turn that waits only here keeps the leaf it started from. If

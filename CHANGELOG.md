@@ -20,6 +20,7 @@ All notable changes to `@baylarsadigov/omp-undo-redo` are recorded here, one sen
 - After a prompt sent while `/undo` or `/redo` was still writing files, a later `/undo` could bring undone edits back and leave the turn before it impossible to undo; the prompt now waits for the command.
 - After `/new` or `/resume` cut off a running turn, the next prompt's edits were missing from the undo history, and until that prompt `/undo` and `/redo` only said the turn was still being finalized.
 - After `/new` or `/resume` cut off a running turn, `/undo` could also revert your own edits, made between aborting the next prompt and sending it again.
+- `/undo` could revert your own edits and delete files you had created, if you made them after aborting a prompt whose first snapshot was still running and then sent it again.
 - After `/move`, `/wt` or `!cd`, `/undo` and `/redo` changed files in the folder you had left and kept the agent's edits in the new one, yet reported success.
 - `/undo` could report restored files while leaving a turn's edits in place, if the prompt was started twice during its snapshot or the turn's start hung on git for over 30 s.
 - A turn whose start hung on git for over 30 s could be missing from the undo history, or in it twice.

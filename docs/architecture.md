@@ -159,10 +159,10 @@ The phase is per turn, not per session, because turns overlap: after a slow snap
 still be finalizing, and another capturing, when the next starts. `SessionState` therefore names
 the latest turn (`turn`), the one whose before-snapshot is running (`capture`) and the last
 finalize (`finalize`). A checkpoint belongs to the `Turn` that captured it. A prompt started again
-from the same leaf before any run (OMP repeats `before_agent_start` for one prompt when its base
-system prompt changed meanwhile) is the same `Turn` while its snapshot is still running. Once that
-snapshot finished, the prompt gets a new `Turn` and a new snapshot, over the same index: files the
-user edited in between must not count as the turn's.
+from the same leaf before any run (it was aborted and sent again, or OMP repeats
+`before_agent_start` because the base system prompt changed meanwhile) gets a new `Turn` and a new
+snapshot, over the same index: files the user edited in between must not count as the turn's. If the
+first snapshot is still running, the new one waits for it, and tool calls wait for both.
 
 OMP stops waiting for `before_agent_start` after 30 s and runs the turn, which can then still be
 `opening` when git hangs. Its first tool call, or its `agent_end`, rules the snapshot out: the turn

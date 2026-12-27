@@ -369,6 +369,8 @@ describe("a session the host moved to a new id", () => {
       await writeFile(join(cwd, "mine.txt"), "user edit\n");
       await pi.emit("before_agent_start", ctx);
       await pi.emit("agent_start", ctx);
+      // Waits for the snapshot, however slow the machine.
+      await pi.emit("tool_call", ctx);
       await writeFile(join(cwd, "tracked.txt"), "t1\n");
       ctx.leaf = r2.id;
       ctx.branch = ctx.entries = [p2, r2];

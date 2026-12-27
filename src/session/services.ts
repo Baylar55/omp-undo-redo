@@ -29,7 +29,8 @@ export type SessionState = {
   backend?: SessionBackend;
   /** The latest turn, whatever its phase. */
   turn?: Turn;
-  /** The turn whose before-snapshot is running, at most one per session. */
+  /** The turn whose before-snapshot is running, at most one per session, or
+   *  waits for that of the abandoned turn it replaced. */
   capture?: Turn;
   /** The last claimed turn's finalize, queued behind the earlier ones. */
   finalize?: Promise<void>;

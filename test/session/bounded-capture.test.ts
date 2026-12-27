@@ -608,7 +608,7 @@ describe("bounded capture lifecycle", () => {
     }
   });
 
-  it("holds tool calls for the running snapshot when a prompt starts twice at one leaf", async () => {
+  it("holds tool calls for the last snapshot when a prompt starts twice at one leaf", async () => {
     // OMP emits before_agent_start again when the prompt's base system prompt
     // changed meanwhile; a prompt aborted before its run and resent looks the
     // same. Unheld, the tools' edits would leak into the snapshot.
@@ -625,6 +625,7 @@ describe("bounded capture lifecycle", () => {
       expect(adds()).toBe(0);
       await pi.emit("agent_start", ctx);
       await pi.emit("tool_call", ctx);
+      expect(adds()).toBe(2);
       await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
       ctx.leaf = "turn";
       await pi.emit("agent_end", ctx);
@@ -663,6 +664,59 @@ describe("bounded capture lifecycle", () => {
       await expect(readFile(join(cwd, "mine.txt"), "utf8")).resolves.toBe("user edit\n");
       await pi.emit("session_shutdown", ctx);
     } finally {
+      await rmRetry(cwd);
+    }
+  });
+
+  it("keeps the user's edits when a prompt is sent again while its first snapshot runs", async () => {
+    const cwd = await makeRepository();
+    const { runner, adds, seeds } = lateReadRunnerFactory(0);
+    const gate = Promise.withResolvers<void>();
+    const parked = Promise.withResolvers<void>();
+    let park = true;
+    try {
+      const pi = new FakeExtensionApi();
+      ompUndoRedo(pi as never, {
+        captureDeadlineMs: 100,
+        // Parks the first snapshot once it has read the worktree.
+        gitRunnerFactory: (workCwd, env) => {
+          const inner = runner(workCwd, env);
+          const gated: GitRunner = async (args, options) => {
+            if (park && args.includes("write-tree")) {
+              park = false;
+              parked.resolve();
+              await gate.promise;
+            }
+            return inner(args, options);
+          };
+          gated.cwd = workCwd;
+          return gated;
+        },
+      });
+      const ctx = context(cwd, "resent-running-session");
+      await pi.emit("session_start", ctx);
+      await pi.emit("before_agent_start", ctx);
+      await parked.promise;
+      // Aborted before its run, twice; the user edits files before each resend.
+      await writeFile(join(cwd, "mine.txt"), "user edit\n");
+      await pi.emit("before_agent_start", ctx);
+      await writeFile(join(cwd, "tracked.txt"), "user edit\n");
+      await pi.emit("before_agent_start", ctx);
+      expect(adds()).toBe(1);
+      gate.resolve();
+      await pi.emit("agent_start", ctx);
+      await pi.emit("tool_call", ctx);
+      // One more snapshot, not one per resend, over the first one's index.
+      expect([adds(), seeds()]).toEqual([2, 1]);
+      await writeFile(join(cwd, "tracked.txt"), "agent-edit\n");
+      ctx.leaf = "turn";
+      await pi.emit("agent_end", ctx);
+      expect(await undoWhenSettled(pi, ctx)).toContain("file snapshot restored");
+      await expect(readFile(join(cwd, "tracked.txt"), "utf8")).resolves.toBe("user edit\n");
+      await expect(readFile(join(cwd, "mine.txt"), "utf8")).resolves.toBe("user edit\n");
+      await pi.emit("session_shutdown", ctx);
+    } finally {
+      gate.resolve();
       await rmRetry(cwd);
     }
   });
