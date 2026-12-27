@@ -1639,9 +1639,16 @@ describe("extension lifecycle cleanup", () => {
           }
           // OMP appends its exit entry before it tells extensions.
           at(ctx, "exit");
-          const shutdown = pi.emit("session_shutdown", ctx);
-          release();
-          await Promise.all([shutdown, ended]);
+          // The shutdown waits one real second for the snapshot, too short on a
+          // slow machine: hold that limit back.
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+          try {
+            const shutdown = pi.emit("session_shutdown", ctx);
+            release();
+            await Promise.all([shutdown, ended]);
+          } finally {
+            vi.useRealTimers();
+          }
 
           const again = new FakeExtensionApi();
           ompUndoRedo(again as never);
